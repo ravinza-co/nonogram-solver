@@ -14,11 +14,19 @@ import { pathToFileURL } from 'node:url';
 export const CONFIG = {
   FILLED: '#',
   EMPTY: '.',
-  TOTAL_BUDGET_MS: 52000,
+  TOTAL_BUDGET_MS: 48000,
   OUTPUT_FILES: ['solution.txt', 'grid.txt', 'answer.txt'],
   PLACEMENT_BRANCH_MAX: 48,
   PLACEMENT_ENUM_CAP: 4096,
 };
+
+// CPU-time clock: deadlines are CPU budgets so behaviour is identical on a
+// quiet grader (CPU ~ wall) and a contended dev box (wall >> CPU).
+const CPU_T0 = process.cpuUsage();
+export function nowMs() {
+  const c = process.cpuUsage(CPU_T0);
+  return (c.user + c.system) / 1000;
+}
 
 // ---------------------------------------------------------------- RNG / utils
 
@@ -46,7 +54,7 @@ function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 export function budgetForArea(area) {
   // Deterministic node budget (primary limit). Calibrated in local tests so the
   // whole 10-puzzle set finishes well inside the 60 s wall clock.
-  return clamp(Math.round(area * 30), 4000, 220000);
+  return clamp(Math.round(area * 30), 4000, 600000);
 }
 
 // ------------------------------------------------------- line placement DP
@@ -99,15 +107,17 @@ const lineCache = new Map();
 const LINE_CACHE_CAP = 160000;
 let analyzeScratch = null;
 
+const keyScratch = new Uint8Array(512);
+
 // vals: Int8Array (0 unknown, 1 filled, -1 empty), length n. clue: number[].
-function analyzeLine(vals, n, clue) {
-  const parts = new Array(n);
-  for (let i = 0; i < n; i++) parts[i] = vals[i] === 1 ? '1' : vals[i] === -1 ? '2' : '0';
-  const key = buildAutomaton(clue).key + '|' + parts.join('');
+export function analyzeLine(vals, n, clue) {
+  const auto = buildAutomaton(clue);
+  for (let i = 0; i < n; i++) keyScratch[i] = vals[i] === 1 ? 49 : vals[i] === -1 ? 50 : 48;
+  const key = auto.key + '|' + String.fromCharCode(...keyScratch.subarray(0, n));
   const cached = lineCache.get(key);
   if (cached) return cached;
 
-  const { transF, transE, accept, S, start } = buildAutomaton(clue);
+  const { transF, transE, accept, S, start } = auto;
   const need = (n + 1) * S;
   if (!analyzeScratch || analyzeScratch.cap < need) {
     analyzeScratch = {
@@ -121,62 +131,63 @@ function analyzeLine(vals, n, clue) {
   const fwdA = analyzeScratch.fwd, bwdA = analyzeScratch.bwd;
   const fcntA = analyzeScratch.fcnt, bcntA = analyzeScratch.bcnt;
   fwdA.fill(0, 0, need); bwdA.fill(0, 0, need); fcntA.fill(0, 0, need); bcntA.fill(0, 0, need);
-  const fwd = (i) => fwdA.subarray(i * S, (i + 1) * S);
-  const bwd = (i) => bwdA.subarray(i * S, (i + 1) * S);
-  const fcnt = (i) => fcntA.subarray(i * S, (i + 1) * S);
-  const bcnt = (i) => bcntA.subarray(i * S, (i + 1) * S);
-  fwd(0)[start] = 1;
-  fcnt(0)[start] = 1;
+  fwdA[start] = 1;
+  fcntA[start] = 1;
   let logScale = 0;
   for (let i = 0; i < n; i++) {
     const v = vals[i];
-    const f = fwd(i), fn = fwd(i + 1), c = fcnt(i), cn = fcnt(i + 1);
+    const fb = i * S, fnb = (i + 1) * S;
+    const canF = v !== -1, canE = v !== 1;
     for (let s = 0; s < S; s++) {
-      if (!f[s]) continue;
-      if (v !== -1 && transF[s] >= 0) { fn[transF[s]] = 1; cn[transF[s]] += c[s]; }
-      if (v !== 1 && transE[s] >= 0) { fn[transE[s]] = 1; cn[transE[s]] += c[s]; }
+      if (!fwdA[fb + s]) continue;
+      const c = fcntA[fb + s];
+      if (canF && transF[s] >= 0) { fwdA[fnb + transF[s]] = 1; fcntA[fnb + transF[s]] += c; }
+      if (canE && transE[s] >= 0) { fwdA[fnb + transE[s]] = 1; fcntA[fnb + transE[s]] += c; }
     }
     let mx = 0;
-    for (let s = 0; s < S; s++) if (cn[s] > mx) mx = cn[s];
+    for (let s = 0; s < S; s++) if (fcntA[fnb + s] > mx) mx = fcntA[fnb + s];
     if (mx > 0) {
-      for (let s = 0; s < S; s++) cn[s] /= mx;
+      for (let s = 0; s < S; s++) fcntA[fnb + s] /= mx;
       logScale += Math.log(mx);
     }
   }
-  for (let s = 0; s < S; s++) { bwd(n)[s] = accept[s]; bcnt(n)[s] = accept[s]; }
+  const nb = n * S;
+  for (let s = 0; s < S; s++) { bwdA[nb + s] = accept[s]; bcntA[nb + s] = accept[s]; }
   for (let i = n - 1; i >= 0; i--) {
     const v = vals[i];
-    const b = bwd(i), bn = bwd(i + 1), c = bcnt(i), cn = bcnt(i + 1);
+    const bb = i * S, bnb = (i + 1) * S;
+    const canF = v !== -1, canE = v !== 1;
     for (let s = 0; s < S; s++) {
       let ok = 0, ways = 0;
-      if (v !== -1 && transF[s] >= 0 && bn[transF[s]]) { ok = 1; ways += cn[transF[s]]; }
-      if (v !== 1 && transE[s] >= 0 && bn[transE[s]]) { ok = 1; ways += cn[transE[s]]; }
-      b[s] = ok; c[s] = ways;
+      if (canF && transF[s] >= 0 && bwdA[bnb + transF[s]]) { ok = 1; ways += bcntA[bnb + transF[s]]; }
+      if (canE && transE[s] >= 0 && bwdA[bnb + transE[s]]) { ok = 1; ways += bcntA[bnb + transE[s]]; }
+      bwdA[bb + s] = ok; bcntA[bb + s] = ways;
     }
     let mx = 0;
-    for (let s = 0; s < S; s++) if (c[s] > mx) mx = c[s];
-    if (mx > 0) for (let s = 0; s < S; s++) c[s] /= mx;
+    for (let s = 0; s < S; s++) if (bcntA[bb + s] > mx) mx = bcntA[bb + s];
+    if (mx > 0) for (let s = 0; s < S; s++) bcntA[bb + s] /= mx;
   }
 
-  const contradiction = !bwd(0)[start];
+  const contradiction = !bwdA[start];
   const prob = new Float64Array(n);
   const forced = [];
   let ambiguous = 0;
   let placementsLog = -Infinity;
   if (!contradiction) {
     let acceptWays = 0;
-    for (let s = 0; s < S; s++) if (accept[s]) acceptWays += fcnt(n)[s];
+    for (let s = 0; s < S; s++) if (accept[s]) acceptWays += fcntA[nb + s];
     placementsLog = logScale + Math.log(Math.max(acceptWays, 1e-300));
     for (let i = 0; i < n; i++) {
       const v = vals[i];
       if (v === 1) { prob[i] = 1; continue; }
       if (v === -1) { prob[i] = 0; continue; }
       let canF = 0, canE = 0, waysF = 0, waysE = 0;
-      const f = fwd(i), bn = bwd(i + 1), c = fcnt(i), cn = bcnt(i + 1);
+      const fb = i * S, bnb = (i + 1) * S;
       for (let s = 0; s < S; s++) {
-        if (!f[s]) continue;
-        if (transF[s] >= 0 && bn[transF[s]]) { canF = 1; waysF += c[s] * cn[transF[s]]; }
-        if (transE[s] >= 0 && bn[transE[s]]) { canE = 1; waysE += c[s] * cn[transE[s]]; }
+        if (!fwdA[fb + s]) continue;
+        const c = fcntA[fb + s];
+        if (transF[s] >= 0 && bwdA[bnb + transF[s]]) { canF = 1; waysF += c * bcntA[bnb + transF[s]]; }
+        if (transE[s] >= 0 && bwdA[bnb + transE[s]]) { canE = 1; waysE += c * bcntA[bnb + transE[s]]; }
       }
       const tot = waysF + waysE;
       prob[i] = tot > 0 ? waysF / tot : 0.5;
@@ -305,44 +316,47 @@ function weightedMarginals(vals, n, clue, cavity, scratch) {
   const fwdA = scratch ? scratch.fwd : new Float64Array(need);
   const bwdA = scratch ? scratch.bwd : new Float64Array(need);
   fwdA.fill(0, 0, need); bwdA.fill(0, 0, need);
-  const fwd = (i) => fwdA.subarray(i * S, (i + 1) * S);
-  const bwd = (i) => bwdA.subarray(i * S, (i + 1) * S);
-  fwd(0)[start] = 1;
+  fwdA[start] = 1;
   for (let i = 0; i < n; i++) {
-    const f = fwd(i), fn = fwd(i + 1);
+    const fb = i * S, fnb = (i + 1) * S;
+    const wfi = wf[i], wei = we[i];
     for (let s = 0; s < S; s++) {
-      if (!f[s]) continue;
-      if (transF[s] >= 0 && wf[i] > 0) fn[transF[s]] += f[s] * wf[i];
-      if (transE[s] >= 0 && we[i] > 0) fn[transE[s]] += f[s] * we[i];
+      const fv = fwdA[fb + s];
+      if (!fv) continue;
+      if (transF[s] >= 0 && wfi > 0) fwdA[fnb + transF[s]] += fv * wfi;
+      if (transE[s] >= 0 && wei > 0) fwdA[fnb + transE[s]] += fv * wei;
     }
     let mx = 0;
-    for (let s = 0; s < S; s++) if (fn[s] > mx) mx = fn[s];
-    if (mx > 0) for (let s = 0; s < S; s++) fn[s] /= mx;
+    for (let s = 0; s < S; s++) if (fwdA[fnb + s] > mx) mx = fwdA[fnb + s];
+    if (mx > 0) for (let s = 0; s < S; s++) fwdA[fnb + s] /= mx;
   }
-  for (let s = 0; s < S; s++) bwd(n)[s] = accept[s];
+  const nb = n * S;
+  for (let s = 0; s < S; s++) bwdA[nb + s] = accept[s];
   for (let i = n - 1; i >= 0; i--) {
-    const b = bwd(i), bn = bwd(i + 1);
+    const bb = i * S, bnb = (i + 1) * S;
+    const wfi = wf[i], wei = we[i];
     for (let s = 0; s < S; s++) {
       let ways = 0;
-      if (transF[s] >= 0) ways += wf[i] * bn[transF[s]];
-      if (transE[s] >= 0) ways += we[i] * bn[transE[s]];
-      b[s] = ways;
+      if (transF[s] >= 0) ways += wfi * bwdA[bnb + transF[s]];
+      if (transE[s] >= 0) ways += wei * bwdA[bnb + transE[s]];
+      bwdA[bb + s] = ways;
     }
     let mx = 0;
-    for (let s = 0; s < S; s++) if (b[s] > mx) mx = b[s];
-    if (mx > 0) for (let s = 0; s < S; s++) b[s] /= mx;
+    for (let s = 0; s < S; s++) if (bwdA[bb + s] > mx) mx = bwdA[bb + s];
+    if (mx > 0) for (let s = 0; s < S; s++) bwdA[bb + s] /= mx;
   }
-  if (bwd(0)[start] <= 0) return null;
+  if (bwdA[start] <= 0) return null;
   const msg = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     if (vals[i] === 1) { msg[i] = 25; continue; }
     if (vals[i] === -1) { msg[i] = -25; continue; }
     let waysF = 0, waysE = 0;
-    const f = fwd(i), bn = bwd(i + 1);
+    const fb = i * S, bnb = (i + 1) * S;
     for (let s = 0; s < S; s++) {
-      if (!f[s]) continue;
-      if (transF[s] >= 0) waysF += f[s] * bn[transF[s]];
-      if (transE[s] >= 0) waysE += f[s] * bn[transE[s]];
+      const fv = fwdA[fb + s];
+      if (!fv) continue;
+      if (transF[s] >= 0) waysF += fv * bwdA[bnb + transF[s]];
+      if (transE[s] >= 0) waysE += fv * bwdA[bnb + transE[s]];
     }
     if (waysF <= 0 && waysE <= 0) return null;
     if (waysE <= 0) msg[i] = 25;
@@ -352,10 +366,18 @@ function weightedMarginals(vals, n, clue, cavity, scratch) {
   return msg;
 }
 
-export function computeBeliefs(w, h, rowClues, colClues, grid, rounds = 160, damp = 0.7, deadlineMs = Infinity) {
+export function computeBeliefs(w, h, rowClues, colClues, grid, rounds = 160, damp = 0.7, deadlineMs = Infinity, opts = {}) {
   const total = w * h;
   const Lrow = new Float64Array(total);
   const Lcol = new Float64Array(total);
+  if (opts.initSeed) {
+    const rng = mulberry32(opts.initSeed >>> 0);
+    const amp = opts.initAmp ?? 0.6;
+    for (let i = 0; i < total; i++) {
+      Lrow[i] = (rng() * 2 - 1) * amp;
+      Lcol[i] = (rng() * 2 - 1) * amp;
+    }
+  }
   const buf = new Int8Array(Math.max(w, h));
   const cavity = new Float64Array(Math.max(w, h));
   let sMax = 0;
@@ -371,7 +393,7 @@ export function computeBeliefs(w, h, rowClues, colClues, grid, rounds = 160, dam
   let used = 0;
   const prevSign = new Int8Array(total);
   for (let round = 0; round < rounds; round++) {
-    if (Date.now() > deadlineMs) break;
+    if (nowMs() > deadlineMs) break;
     used = round + 1;
     maxDelta = 0;
     for (let y = 0; y < h; y++) {
@@ -487,7 +509,7 @@ export function lineSolveOnly(w, h, rowClues, colClues) {
   };
 }
 
-function createSolver(w, h, rowClues, colClues, seed) {
+export function createSolver(w, h, rowClues, colClues, seed) {
   const total = w * h;
   const grid = new Int8Array(total);
   const trail = [];
@@ -504,10 +526,14 @@ function createSolver(w, h, rowClues, colClues, seed) {
   const linePriority = new Float64Array(h + w);
   for (let i = 0; i < h + w; i++) linePriority[i] = rng();
 
+  const reasonLine = new Int16Array(total).fill(-1);
+  const trailPos = new Int32Array(total).fill(-1);
   const solver = {
     grid,
     rng,
     _trail: trail,
+    reasonLine,
+    trailPos,
     cellPriority,
     linePriority,
     knownCount: 0,
@@ -520,6 +546,7 @@ function createSolver(w, h, rowClues, colClues, seed) {
     propagate,
     setCell,
     undoTo,
+    trailLength: () => trail.length,
     lineVals,
     lineClue,
     lineLength,
@@ -542,6 +569,8 @@ function createSolver(w, h, rowClues, colClues, seed) {
   }
   function setCell(idx, val) {
     grid[idx] = val;
+    trailPos[idx] = trail.length;
+    reasonLine[idx] = -1;
     trail.push(idx);
     solver.knownCount++;
     const zi = idx * 2 + (val === 1 ? 0 : 1);
@@ -577,14 +606,16 @@ function createSolver(w, h, rowClues, colClues, seed) {
       const n = lineVals(line, buf);
       const res = analyzeLine(buf, n, lineClue(line));
       solver.lastAnalysis[line] = res;
-      if (res.contradiction) return false;
+      if (res.contradiction) { solver.lastContradictionLine = line; return false; }
       for (const [pos, val] of res.forced) {
         const idx = cellIndex(line, pos);
         if (grid[idx] === 0) {
           setCell(idx, val);
+          reasonLine[idx] = line;
           const perp = line < h ? h + pos : pos;
           if (!inq[perp]) { inq[perp] = 1; queue.push(perp); }
         } else if (grid[idx] !== val) {
+          solver.lastContradictionLine = line;
           return false;
         }
       }
@@ -657,7 +688,7 @@ function hillClimb(g01, w, h, rowClues, colClues, seed, deadlineMs) {
   let sideways = 0;
   const sidewaysCap = w * h;
   for (let pass = 0; pass < 80 && total > 0; pass++) {
-    if (Date.now() > deadlineMs) break;
+    if (nowMs() > deadlineMs) break;
     let improved = false;
     for (const idx of order) {
       if (total === 0) break;
@@ -850,7 +881,7 @@ export function minConflicts(g01, w, h, rowClues, colClues, beliefsL, seed, dead
   let anneal = false, temp = 1.6, sinceBestA = 0;
   while (total > 0) {
     if (steps >= stepBudget) break;
-    if ((steps & 127) === 0 && Date.now() > deadlineMs) break;
+    if ((steps & 127) === 0 && nowMs() > deadlineMs) break;
     if (!anneal && restarts >= 2) anneal = true;
     if (anneal) {
       // Simulated annealing: random violated line, best of 3 random cells,
@@ -1068,7 +1099,7 @@ export function minConflicts(g01, w, h, rowClues, colClues, beliefsL, seed, dead
 }
 
 export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
-  const t0 = Date.now();
+  const t0 = nowMs();
   const area = w * h;
   const nodeBudget = opts.nodeBudget ?? budgetForArea(area);
   const deadlineMs = opts.deadlineMs ?? t0 + 30000;
@@ -1080,14 +1111,22 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
   let status = 'exhausted';
   const climbReserve = clamp(Math.round(area * 1.2), 700, 5000);
   let dfsDeadline = deadlineMs - climbReserve;
-  let beliefsL = null;
+  const warm = opts.warm ?? null;
+  const stage = warm?.stage ?? 0;
+  let beliefsL = warm?.beliefsL ?? null;
+  let crState = warm?.crState ?? null;
+  let mcBest = warm?.bestGrid01
+    ? { grid01: warm.bestGrid01, violation: warm.bestViolation ?? Infinity }
+    : null;
+  let bpRoundsUsed = warm?.bpRoundsUsed ?? 0;
   let lastBeliefKnown = -1;
   let beliefRefreshes = 0;
   let lastRefreshNode = 0;
   let refreshEnabled = true;
+  let shavingEnabled = true;
   let plainDfsT0 = 0;
   const diag = { bpMs: 0, mcMs: 0, dfsMs: 0, mc2Ms: 0, mcSteps: 0 };
-  let mcBest = null; // {grid01, violation} from the pre-DFS min-conflicts phase
+  // mcBest declared above (warm-start aware): best complete grid so far.
   const beliefRefreshGap = Math.max(60, Math.round(area * 0.06));
 
   function chooseBranchLine() {
@@ -1111,11 +1150,11 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
     solver.nodes++;
     if (solver.nodes > nodeBudget) { const e = new Error('node budget'); e.code = 'BUDGET'; throw e; }
     if (solver.nodes > (solver.nodeCap ?? Infinity)) { const e = new Error('node slice'); e.code = 'SLICE'; throw e; }
-    if ((solver.nodes & 63) === 0 && Date.now() > dfsDeadline) {
+    if ((solver.nodes & 63) === 0 && nowMs() > dfsDeadline) {
       const e = new Error('deadline'); e.code = 'TIMEOUT'; throw e;
     }
     if (!solver.propagate(queueInit)) return false;
-    if (depth <= 2 && solver.knownCount < area && Date.now() < dfsDeadline - 500) {
+    if (shavingEnabled && depth <= 2 && solver.knownCount < area && nowMs() < dfsDeadline - 500) {
       // Singleton-consistency shaving: probe ambiguous cells; a value that
       // propagates to contradiction forces the opposite value.
       const candMap = new Map();
@@ -1135,7 +1174,7 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
       const cands = [...candMap.entries()].sort((a, b) => a[1] - b[1]).slice(0, 24).map((e) => e[0]);
       for (const idx of cands) {
         if (solver.grid[idx] !== 0) continue;
-        if (Date.now() > dfsDeadline - 300) break;
+        if (nowMs() > dfsDeadline - 300) break;
         const rowLine = Math.floor(idx / w), colLine = h + (idx % w);
         const cp = solver.trailLength();
         solver.setCell(idx, 1);
@@ -1157,7 +1196,7 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
     if (
       beliefsL && refreshEnabled && beliefRefreshes < 3 && solver.nodes - lastRefreshNode >= 3000 &&
       solver.knownCount - lastBeliefKnown >= beliefRefreshGap &&
-      Date.now() < dfsDeadline - 1500
+      nowMs() < dfsDeadline - 1500
     ) {
       const bp = computeBeliefs(w, h, rowClues, colClues, solver.grid, 40, 0.7, dfsDeadline - 800);
       beliefRefreshes++;
@@ -1308,13 +1347,18 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
         solution = Int8Array.from(solver.grid);
         status = 'solved';
       } else {
-        if (area >= 400 && Date.now() < dfsDeadline - 600) {
-          const bpT0 = Date.now();
-          const bp = computeBeliefs(w, h, rowClues, colClues, solver.grid, 70, 0.7, dfsDeadline - 600);
-          diag.bpMs = Date.now() - bpT0;
-          if (bp) { beliefsL = bp.L; lastBeliefKnown = solver.knownCount; }
+        const bpRoundsTarget = area >= 2500 ? 170 : area >= 900 ? 120 : 90;
+        if (area >= 400 && (!beliefsL || bpRoundsUsed < bpRoundsTarget) && nowMs() < deadlineMs - 400) {
+          const bpT0 = nowMs();
+          const bp = computeBeliefs(w, h, rowClues, colClues, solver.grid, bpRoundsTarget, 0.7, deadlineMs - 300);
+          diag.bpMs = nowMs() - bpT0;
+          if (bp) { beliefsL = bp.L; bpRoundsUsed = bp.roundsUsed; lastBeliefKnown = solver.knownCount; }
+        } else if (beliefsL) {
+          lastBeliefKnown = solver.knownCount;
         }
-        // Phases for large puzzles: min-conflicts <-> exact LNS rounds.
+        // Phases for large puzzles: BP -> min-conflicts -> core-DFS threshold
+        // sweep (fix BP-confident cells, probing DFS on the residual core) ->
+        // LNS repair -> second sweep. Warm retries skip BP/MC-A and escalate.
         if (beliefsL && area >= 900) {
           const fillFromBeliefs = () => {
             const g = new Uint8Array(area);
@@ -1323,12 +1367,30 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
             }
             return g;
           };
-          let bestComplete = { grid01: fillFromBeliefs(), violation: Infinity };
-          bestComplete.violation = gridViolation(bestComplete.grid01, w, h, rowClues, colClues);
+          let bestComplete = mcBest && mcBest.grid01
+            ? { grid01: mcBest.grid01, violation: mcBest.violation }
+            : { grid01: fillFromBeliefs(), violation: Infinity };
+          if (!Number.isFinite(bestComplete.violation)) {
+            bestComplete.violation = gridViolation(bestComplete.grid01, w, h, rowClues, colClues);
+          }
           mcBest = bestComplete;
+          const acceptComplete = (grid01, violation) => {
+            if (violation < bestComplete.violation) {
+              bestComplete = { grid01, violation };
+              mcBest = bestComplete;
+            }
+            if (bestComplete.violation === 0 && !solution) {
+              const cand = new Int8Array(area);
+              for (let i = 0; i < area; i++) cand[i] = bestComplete.grid01[i] ? 1 : -1;
+              if (verifyGrid(cand, w, h, rowClues, colClues)) {
+                solution = cand;
+                status = 'solved-mc';
+              }
+            }
+          };
           const baseCheckpoint = solver.trailLength();
           let lnsNodesUsed = 0;
-          const LNS_NODE_BUDGET = 180000;
+          const LNS_NODE_BUDGET = 220000;
           const runLNS = (g01) => {
             refreshEnabled = false;
             const savedDfsDeadline = dfsDeadline;
@@ -1343,11 +1405,11 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
               for (let y = 0; y < h; y++) buf2[y] = g01[y * w + x];
               if (lineViolationFast(buf2, h, colClues[x]) > 0) vCols[x] = 1;
             }
-            const thresholds = [2, 3, 5, 8, 12, 20, 1e9];
+            const thresholds = [3, 5, 8, 12, 20, 1e9];
             for (let iter = 0; iter < thresholds.length; iter++) {
               if (lnsNodesUsed > LNS_NODE_BUDGET) break;
-              if (Date.now() > dfsDeadline - 200) break;
-              let sliceNodes = 6000;
+              if (nowMs() > dfsDeadline - 200) break;
+              let sliceNodes = 8000;
               while (true) {
                 const affected = solver.undoTo(baseCheckpoint);
                 const region = new Uint8Array(area);
@@ -1369,18 +1431,18 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
                   }
                 }
                 solver.nodeCap = solver.nodes + sliceNodes;
-                const lnsT0 = Date.now();
+                const lnsT0 = nowMs();
                 const nodesBefore = solver.nodes;
                 let threw = null;
                 let ok = false;
                 try { ok = dfs([...queue]); } catch (e) { threw = e; }
                 lnsNodesUsed += solver.nodes - nodesBefore;
-                diag.dfsMs += Date.now() - lnsT0;
+                diag.dfsMs += nowMs() - lnsT0;
                 if (ok) { status = 'solved-lns'; solver.nodeCap = Infinity; refreshEnabled = true; dfsDeadline = savedDfsDeadline; return true; }
                 if (threw) {
                   if (threw.code === 'TIMEOUT') { dfsDeadline = savedDfsDeadline; throw threw; }
                   if (threw.code !== 'SLICE' && threw.code !== 'BUDGET') throw threw;
-                  if (sliceNodes < 60000 && lnsNodesUsed <= LNS_NODE_BUDGET && Date.now() < dfsDeadline - 200) { sliceNodes *= 3; continue; }
+                  if (sliceNodes < 72000 && lnsNodesUsed <= LNS_NODE_BUDGET && nowMs() < dfsDeadline - 200) { sliceNodes *= 3; continue; }
                 }
                 break;
               }
@@ -1391,63 +1453,1167 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
             dfsDeadline = savedDfsDeadline;
             return false;
           };
-          const mcStepBudget = clamp(Math.round(area * 3), 4000, 16000);
-          let mcStepsUsed = 0;
-          for (let round = 0; round < 4 && !solution && Date.now() < dfsDeadline - 300; round++) {
-            const mcT0 = Date.now();
-            const stepsThisRound = round === 0
-              ? Math.round(mcStepBudget * 0.35)
-              : Math.max(500, Math.ceil((mcStepBudget - mcStepsUsed) / (4 - round)));
+          const reasonCache = new Map();
+          // Fine-grained conflict analysis: a forced cell's reason is a
+          // deletion-minimal subset of known cells in its reason line that
+          // still forces it (tested with the line DP). Walking these
+          // reasons from a contradiction line yields the few externally-set
+          // cells actually responsible, instead of whole lines.
+          const lineClueOf = (line) => (line < h ? rowClues[line] : colClues[line - h]);
+          const minimizeKnown = (line, excludePos, testFn, beforePos = Infinity) => {
+            const n = solver.lineLength(line);
+            const clue = lineClueOf(line);
+            const K = new Set();
+            for (let q = 0; q < n; q++) {
+              if (q === excludePos) continue;
+              const ci = solver.cellIndex(line, q);
+              if (solver.grid[ci] !== 0 && solver.trailPos[ci] < beforePos) K.add(q);
+            }
+            const vals = new Int8Array(n);
+            const buildVals = () => {
+              vals.fill(0);
+              for (const q of K) vals[q] = solver.grid[solver.cellIndex(line, q)];
+              return vals;
+            };
+            // Try removing later-set cells first (keeps early causes).
+            const order = [...K].sort((a, b) => solver.trailPos[solver.cellIndex(line, b)] - solver.trailPos[solver.cellIndex(line, a)]);
+            for (const q of order) {
+              K.delete(q);
+              if (!testFn(analyzeLine(buildVals(), n, clue))) K.add(q);
+            }
+            return [...K].map((q) => solver.cellIndex(line, q));
+          };
+          const fineReason = (line, idx) => {
+            const pos = line < h ? idx % w : Math.floor(idx / w);
+            const n = solver.lineLength(line);
+            let valsKey = '';
+            for (let q = 0; q < n; q++) valsKey += solver.grid[solver.cellIndex(line, q)] + 1;
+            const key = line + '|' + pos + '|' + valsKey;
+            if (reasonCache.has(key)) return reasonCache.get(key);
+            const val = solver.grid[idx];
+            const cells = minimizeKnown(line, pos, (res) => !res.contradiction && res.forced.some(([p, v]) => p === pos && v === val), solver.trailPos[idx]);
+            reasonCache.set(key, cells);
+            return cells;
+          };
+          // Walk fine reasons backwards from a contradiction line to the
+          // externally-set (fixing/decision) cells that caused it, up to a
+          // depth limit. Shallow walks already capture wrong cells (they sit
+          // close to contradictions) at a fraction of the cost; callers
+          // escalate depth when a conflict repeats. Base cells (set before
+          // baseCheckpoint) are sound leaves.
+          const collectConflict = (contraLine, maxDepth = 3) => {
+            const participants = new Set();
+            if (contraLine < 0) return participants;
+            const seen = new Set();
+            const queue = [];
+            // Seed with a deletion-minimal contradictory subset of the
+            // contradiction line's known cells.
+            for (const ci of minimizeKnown(contraLine, -1, (res) => res.contradiction)) queue.push([ci, 0]);
+            let expansions = 0;
+            while (queue.length) {
+              const [idx, depth] = queue.pop();
+              if (seen.has(idx)) continue;
+              seen.add(idx);
+              if (solver.grid[idx] === 0) continue;
+              if (solver.trailPos[idx] < baseCheckpoint) continue;
+              const reason = solver.reasonLine[idx];
+              if (reason < 0) { participants.add(idx); continue; }
+              if (depth >= maxDepth || expansions >= 600) continue;
+              expansions++;
+              for (const ci of fineReason(reason, idx)) queue.push([ci, depth + 1]);
+            }
+            return participants;
+          };
+
+          // --- Probing DFS on the current partial grid: probe ambiguous cells
+          // (both values + propagation) to detect forced cells and branch on
+          // max probe gain. Returns 'solved' | 'cap' | 'unsat'; on failure the
+          // grid is restored to its entry state.
+          const runProbingDfs = (cap, attemptDeadline) => {
+            const entryCp = solver.trailLength();
+            const failedCore = new Set();
+            let coreNodes = 0;
+            let capHit = false;
+            let conflictCell = -1;
+            let conflictCells = [];
+            const recordConflict = (participants, cellIdx) => {
+              if (conflictCell >= 0 || !participants) return;
+              conflictCell = cellIdx;
+              conflictCells = [...participants].filter((c) => c !== cellIdx);
+            };
+            const probeCell = (idx) => {
+              const row = Math.floor(idx / w), col = h + (idx % w);
+              const res = {};
+              for (const val of [1, -1]) {
+                const cp = solver.trailLength();
+                const before = solver.knownCount;
+                solver.setCell(idx, val);
+                const ok = solver.propagate([row, col]);
+                const participants = ok || conflictCell >= 0 ? null : collectConflict(solver.lastContradictionLine ?? -1);
+                res[val] = { ok, gain: solver.knownCount - before, participants };
+                solver.undoTo(cp);
+              }
+              return res;
+            };
+            const coreDfs = (depth) => {
+              coreNodes++;
+              solver.nodes++;
+              if (coreNodes > cap) { capHit = true; return false; }
+              if ((coreNodes & 255) === 0 && nowMs() > attemptDeadline) { capHit = true; return false; }
+              if (solver.knownCount === area) {
+                if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
+                  solution = Int8Array.from(solver.grid);
+                  status = 'solved-core';
+                  return true;
+                }
+                return false;
+              }
+              const key = solver.hash1 + '_' + solver.hash2;
+              if (failedCore.has(key)) return false;
+              const unknowns = [];
+              for (let i = 0; i < area; i++) if (solver.grid[i] === 0) unknowns.push(i);
+              unknowns.sort((a, b) => Math.abs(beliefsL[a]) - Math.abs(beliefsL[b]));
+              const probeSet = unknowns.slice(0, depth < 2 ? 48 : 16);
+              let bestIdx = -1, bestGain = -1;
+              const forcedNow = [];
+              for (const idx of probeSet) {
+                if (solver.grid[idx] !== 0) continue;
+                const res = probeCell(idx);
+                if (!res[1].ok && !res[-1].ok) {
+                  const cs = new Set();
+                  for (const c of res[1].participants ?? []) cs.add(c);
+                  for (const c of res[-1].participants ?? []) cs.add(c);
+                  recordConflict(cs, idx);
+                  if (failedCore.size < 200000) failedCore.add(key);
+                  return false;
+                }
+                if (!res[1].ok || !res[-1].ok) { forcedNow.push([idx, res[1].ok ? 1 : -1]); continue; }
+                const g = res[1].gain + res[-1].gain;
+                if (g > bestGain) { bestGain = g; bestIdx = idx; }
+              }
+              if (forcedNow.length) {
+                const cp = solver.trailLength();
+                const queue = new Set();
+                for (const [idx, val] of forcedNow) {
+                  if (solver.grid[idx] === 0) {
+                    solver.setCell(idx, val);
+                    queue.add(Math.floor(idx / w));
+                    queue.add(h + (idx % w));
+                  }
+                }
+                if (!solver.propagate([...queue])) {
+                  if (conflictCell < 0) recordConflict(collectConflict(solver.lastContradictionLine ?? -1), forcedNow[0][0]);
+                  solver.undoTo(cp);
+                  return false;
+                }
+                const r = coreDfs(depth);
+                solver.undoTo(cp);
+                if (!r && !capHit && failedCore.size < 200000) failedCore.add(key);
+                return r;
+              }
+              if (bestIdx < 0) bestIdx = unknowns[0];
+              const first = beliefsL[bestIdx] >= 0 ? 1 : -1;
+              const row = Math.floor(bestIdx / w), col = h + (bestIdx % w);
+              for (const val of [first, -first]) {
+                const cp = solver.trailLength();
+                solver.setCell(bestIdx, val);
+                const ok = solver.propagate([row, col]);
+                if (!ok && conflictCell < 0) recordConflict(collectConflict(solver.lastContradictionLine ?? -1), bestIdx);
+                if (ok && coreDfs(depth + 1)) return true;
+                solver.undoTo(cp);
+                if (capHit) return false;
+              }
+              if (failedCore.size < 200000) failedCore.add(key);
+              return false;
+            };
+            const t0p = nowMs();
+            const ok = coreDfs(0);
+            diag.dfsMs += nowMs() - t0p;
+            diag.coreNodes = (diag.coreNodes ?? 0) + coreNodes;
+            if (!ok) solver.undoTo(entryCp);
+            return { result: ok ? 'solved' : capHit ? 'cap' : 'unsat', nodes: coreNodes, conflictCell, conflictCells };
+          };
+
+          // Placement-branching DFS on the current partial grid (cheaper
+          // nodes than probing DFS; used as second engine on cap-hit).
+          // Returns 'solved' | 'unsat' | 'cap'; grid restored on failure.
+          const runPlacementDfs = (nodeCap, attemptDeadline) => {
+            const entryCp = solver.trailLength();
+            const savedDeadline = dfsDeadline;
+            const savedBeliefs = beliefsL;
+            dfsDeadline = attemptDeadline;
+            refreshEnabled = false;
+            shavingEnabled = false;
+            solver.nodeCap = solver.nodes + nodeCap;
+            const t0 = nowMs();
+            let ok = false, threw = null;
+            try { ok = dfs(allLines); } catch (e) { threw = e; }
+            diag.dfsMs += nowMs() - t0;
+            solver.nodeCap = Infinity;
+            refreshEnabled = true;
+            shavingEnabled = true;
+            beliefsL = savedBeliefs;
+            dfsDeadline = savedDeadline;
+            if (ok) { status = 'solved-core'; return 'solved'; }
+            solver.undoTo(entryCp);
+            if (threw && threw.code !== 'SLICE' && threw.code !== 'BUDGET' && threw.code !== 'TIMEOUT') throw threw;
+            return threw ? 'cap' : 'unsat';
+          };
+
+          // Confident-branching DFS: branch on the most confident unknown
+          // cell (BP sign first). On clean cores this cascades through
+          // propagation in a handful of nodes; on poisoned cores it proves
+          // unsat almost immediately, which makes it the right engine for
+          // conflict-driven repair rounds.
+          const runConfDfs = (cap, attemptDeadline, conflictDepth = 3, branchSeed = 0) => {
+            const entryCp = solver.trailLength();
+            const failed = new Set();
+            let nodes = 0;
+            let capHit = false;
+            let conflictCells = [];
+            const conflictSet = new Set();
+            let conflictCount = 0;
+            let conflictSig = '';
+            let conflictBranchCell = -1;
+            let conflictBranchVal = 0;
+            const dfsC = () => {
+              nodes++;
+              solver.nodes++;
+              if (nodes > cap) { capHit = true; return false; }
+              if ((nodes & 255) === 0 && nowMs() > attemptDeadline) { capHit = true; return false; }
+              if (solver.knownCount === area) {
+                if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
+                  solution = Int8Array.from(solver.grid);
+                  status = 'solved-core';
+                  return true;
+                }
+                return false;
+              }
+              const key = solver.hash1 + '_' + solver.hash2;
+              if (failed.has(key)) return false;
+              let best = -1, bestAbs = -1;
+              for (let i = 0; i < area; i++) {
+                if (solver.grid[i] !== 0) continue;
+                let a = Math.abs(beliefsL[i]);
+                if (branchSeed) a += ((Math.imul(i, 2654435761) + Math.imul(branchSeed, 40503)) >>> 0) % 1000 / 500;
+                if (a > bestAbs) { bestAbs = a; best = i; }
+              }
+              const first = beliefsL[best] >= 0 ? 1 : -1;
+              const row = Math.floor(best / w), col = h + (best % w);
+              for (const val of [first, -first]) {
+                const cp = solver.trailLength();
+                solver.setCell(best, val);
+                const ok = solver.propagate([row, col]);
+                if (!ok && conflictCount < 40) {
+                  conflictCount++;
+                  if (conflictCells.length === 0) {
+                    conflictSig = (solver.lastContradictionLine ?? -1) + ':' + best;
+                    conflictBranchCell = best;
+                    conflictBranchVal = val;
+                  }
+                  for (const c of collectConflict(solver.lastContradictionLine ?? -1, conflictDepth)) {
+                    if (c !== best && !conflictSet.has(c)) { conflictSet.add(c); conflictCells.push(c); }
+                  }
+                }
+                if (ok && dfsC()) return true;
+                solver.undoTo(cp);
+                if (capHit) return false;
+              }
+              if (failed.size < 200000) failed.add(key);
+              return false;
+            };
+            const t0 = nowMs();
+            const ok = dfsC();
+            diag.dfsMs += nowMs() - t0;
+            diag.coreNodes = (diag.coreNodes ?? 0) + nodes;
+            if (!ok) solver.undoTo(entryCp);
+            return { result: ok ? 'solved' : capHit ? 'cap' : 'unsat', nodes, conflictCells, conflictSig, conflictBranchCell, conflictBranchVal };
+          };
+
+          // --- Core conflict repair: fix BP-confident cells, prove the core
+          // unsat with probing DFS (cheap when poisoned), flip the most
+          // conflict-active fixing cells, repeat. Clean cores solve in a
+          // handful of nodes, so rounds stay fast until the wrong cells are
+          // flipped.
+          const coreConflictRepair = (attemptDeadline) => {
+            // Retry diversity: later stages vary the fixing threshold, and
+            // stage 3 restarts clean (accumulated bans/flips can trap the
+            // search in a local optimum).
+            const freshRestart = stage === 3;
+            const banned = new Set(freshRestart ? [] : (crState?.banned ?? []));
+            const sThr = stage === 0 ? 8 : [12, 6, 10, 8][(stage - 1) % 4];
+            const bpSign = (i) => (beliefsL[i] >= 0 ? 1 : -1);
+            const fixedSet = new Set();
+            solver.undoTo(baseCheckpoint);
+            solver.propagate(allLines);
+            // BP-variant consensus: a second BP run (different damping and
+            // init) disagrees with the first mainly on its error clusters.
+            // Fix only cells both variants agree on confidently.
+            let l2Arr = crState?.l2 ?? null;
+            if (!l2Arr) {
+              const gridSnap = Int8Array.from(solver.grid);
+              const r2 = computeBeliefs(w, h, rowClues, colClues, gridSnap, 100, 0.5, attemptDeadline, { initSeed: 12345 });
+              l2Arr = [...r2.L];
+            }
+            for (let i = 0; i < area; i++) {
+              if (solver.grid[i] !== 0 || banned.has(i)) continue;
+              if (Math.abs(beliefsL[i]) < sThr) continue;
+              if (stage < 2 && ((l2Arr[i] >= 0) !== (beliefsL[i] >= 0) || Math.abs(l2Arr[i]) < 4)) continue;
+              fixedSet.add(i);
+            }
+            const decisions = new Map(freshRestart ? [] : (crState?.decisions ?? [])); // cell -> flipped value (cluster flips)
+            const valOf = (i) => decisions.get(i) ?? bpSign(i);
+            const fixBatch = (cells) => {
+              const rec = (cs) => {
+                if (!cs.length) return -1;
+                const cp = solver.trailLength();
+                const q = new Set();
+                for (const i of cs) {
+                  if (solver.grid[i] === 0) {
+                    solver.setCell(i, valOf(i));
+                    q.add(Math.floor(i / w));
+                    q.add(h + (i % w));
+                  }
+                }
+                if (solver.propagate([...q])) return -1;
+                solver.undoTo(cp);
+                if (cs.length === 1) return cs[0];
+                const mid = cs.length >> 1;
+                const o1 = rec(cs.slice(0, mid));
+                if (o1 >= 0) return o1;
+                return rec(cs.slice(mid));
+              };
+              return rec(cells);
+            };
+            // Build the fixed state for a candidate fixing set; returns a
+            // cleanliness grade (higher = cleaner): conf-DFS nodes needed to
+            // prove unsat (poisoned sets prove in a handful), with the
+            // both-fail probe count as tiebreak.
+            let gradeBuilds = 0, gradeMs = 0;
+            const buildState = (S) => {
+              solver.undoTo(baseCheckpoint);
+              solver.propagate(allLines);
+              const cells = [...S].sort((a, b) => Math.abs(beliefsL[b]) - Math.abs(beliefsL[a]));
+              for (let s = 0; s < cells.length; s += 200) {
+                const offender = fixBatch(cells.slice(s, s + 200));
+                if (offender >= 0) { S.delete(offender); banned.add(offender); }
+              }
+            };
+            const buildAndGrade = (S) => {
+              const t0 = nowMs();
+              gradeBuilds++;
+              buildState(S);
+              const res = runConfDfs(120, attemptDeadline, 0);
+              if (res.result === 'solved') { gradeMs += nowMs() - t0; return 10000000; }
+              // Both-fail probes discriminate when proof length saturates:
+              // a poisoned set makes specific core cells fail both values.
+              const unknowns = [];
+              for (let i = 0; i < area; i++) if (solver.grid[i] === 0) unknowns.push(i);
+              unknowns.sort((a, b) => Math.abs(beliefsL[a]) - Math.abs(beliefsL[b]));
+              let bothFail = 0;
+              for (const idx of unknowns.slice(0, 32)) {
+                if (solver.grid[idx] !== 0) continue;
+                const row = Math.floor(idx / w), col = h + (idx % w);
+                let fails = 0;
+                for (const val of [1, -1]) {
+                  const cp = solver.trailLength();
+                  solver.setCell(idx, val);
+                  if (!solver.propagate([row, col])) fails++;
+                  solver.undoTo(cp);
+                }
+                if (fails === 2) bothFail++;
+              }
+              // Grade: harder unsat proof = cleaner set (poisoned sets prove
+              // in a handful of nodes; each wrong cell removed lengthens it).
+              // Two-tier: when the 120-node proof saturates, re-prove with a
+              // 2000-node cap so late-stage removals still register.
+              let g = Math.min(res.nodes, 120) * 100 + (32 - bothFail);
+              if (res.nodes >= 120) {
+                const res2 = runConfDfs(2000, attemptDeadline, 0);
+                if (res2.result === 'solved') { gradeMs += nowMs() - t0; return 10000000; }
+                g = 12000 + Math.min(res2.nodes, 2000);
+              }
+              gradeMs += nowMs() - t0;
+              return g;
+            };
+            const S = new Set(fixedSet);
+            let base = buildAndGrade(S);
+            if (process.env.NONO_DEBUG) console.error(`groupTest base grade=${base} S=${S.size}`);
+            if (process.env.NONO_DEBUG) console.error(`groupTest builds=${gradeBuilds} gradeMs=${gradeMs}`);
+            // Graded group testing: split suspect ranges; recurse only into
+            // ranges whose removal raises the grade (they contain wrong
+            // cells). Single cells whose removal raises the grade are banned.
+            const isolate = (range) => {
+              if (!range.length || nowMs() > attemptDeadline - 100) return;
+              if (range.length === 1) {
+                const c = range[0];
+                const S2 = new Set(S);
+                S2.delete(c);
+                const g = buildAndGrade(S2);
+                if (g > base) {
+                  S.delete(c);
+                  banned.add(c);
+                  base = g;
+                  if (process.env.NONO_DEBUG) console.error(`groupTest ban ${c} grade=${base} S=${S.size}`);
+                }
+                return;
+              }
+              const mid = range.length >> 1;
+              const left = range.slice(0, mid);
+              const right = range.slice(mid);
+              const S2 = new Set(S);
+              for (const c of left) S2.delete(c);
+              if (buildAndGrade(S2) > base) isolate(left);
+              if (nowMs() > attemptDeadline - 100) return;
+              const S3 = new Set(S);
+              for (const c of right) S3.delete(c);
+              if (buildAndGrade(S3) > base) isolate(right);
+            };
+            // Late-stage polish: when the unsat proof is already long the
+            // set is nearly clean and grade increments saturate. Test bans
+            // and flips of proof participants directly against a solve
+            // oracle (conf-DFS): a clean core solves in a few hundred nodes.
+            const musPolish = (baseNodes) => {
+              for (let round = 0; round < 6; round++) {
+                if (nowMs() > attemptDeadline - 100) return 'none';
+                buildState(S);
+                const proof = runConfDfs(20000, attemptDeadline, 2);
+                if (proof.result === 'solved') return 'solved';
+                if (proof.result !== 'unsat') return 'none';
+                const parts = (proof.conflictCells ?? []).filter((c) => S.has(c) && !decisions.has(c));
+                parts.sort((a, b) => Math.abs(beliefsL[a]) - Math.abs(beliefsL[b]));
+                if (process.env.NONO_DEBUG) console.error(`groupTest musPolish round=${round} parts=${parts.length} nodes=${proof.nodes}`);
+                let progressed = false;
+                for (const c of parts.slice(0, 24)) {
+                  if (nowMs() > attemptDeadline - 100) return 'none';
+                  const S2 = new Set(S);
+                  S2.delete(c);
+                  buildState(S2);
+                  const t = runConfDfs(3000, attemptDeadline, 0);
+                  if (t.result === 'solved') { S.delete(c); banned.add(c); return 'solved'; }
+                  if (t.nodes >= 2900 || t.nodes > proof.nodes * 1.25 + 40) {
+                    S.delete(c);
+                    banned.add(c);
+                    progressed = true;
+                    if (process.env.NONO_DEBUG) console.error(`groupTest musBan ${c} nodes=${t.nodes}`);
+                    break;
+                  }
+                }
+                if (progressed) continue;
+                // Pair flips among participants (distance ≤ 2).
+                const pset = new Set(parts);
+                let flipped = false;
+                outerPair: for (const c of parts.slice(0, 24)) {
+                  const x = c % w, y = Math.floor(c / w);
+                  const nbrs = [];
+                  if (x + 1 < w) nbrs.push(c + 1);
+                  if (y + 1 < h) nbrs.push(c + w);
+                  if (x + 2 < w) nbrs.push(c + 2);
+                  if (y + 2 < h) nbrs.push(c + 2 * w);
+                  for (const n of nbrs) {
+                    if (!pset.has(n) || decisions.has(n)) continue;
+                    if (nowMs() > attemptDeadline - 100) return 'none';
+                    decisions.set(c, -bpSign(c));
+                    decisions.set(n, -bpSign(n));
+                    buildState(S);
+                    const t = runConfDfs(3000, attemptDeadline, 0);
+                    if (t.result === 'solved') return 'solved';
+                    if (t.nodes >= 2900 || t.nodes > proof.nodes * 1.25 + 40) {
+                      flipped = true;
+                      if (process.env.NONO_DEBUG) console.error(`groupTest musFlip ${c},${n} nodes=${t.nodes}`);
+                      break outerPair;
+                    }
+                    decisions.delete(c);
+                    decisions.delete(n);
+                  }
+                }
+                if (!flipped) break;
+              }
+              // Phase 2: probing DFS on the fixed core; on unsat, bulk-unfix
+              // the first conflict's participants (lowest |L| first).
+              let anyProgress = false;
+              for (let iter = 0; iter < 8; iter++) {
+                if (nowMs() > attemptDeadline - 100) break;
+                buildState(S);
+                const pr = runProbingDfs(20000, attemptDeadline);
+                if (pr.result === 'solved') return 'solved';
+                if (pr.result !== 'unsat') break;
+                const cand = (pr.conflictCells ?? []).filter((c) => S.has(c) && !decisions.has(c));
+                cand.sort((a, b) => Math.abs(beliefsL[a]) - Math.abs(beliefsL[b]));
+                const unfix = cand.slice(0, 40);
+                if (process.env.NONO_DEBUG) console.error(`groupTest musProbe iter=${iter} nodes=${pr.nodes} unfix=${unfix.length}`);
+                if (!unfix.length) break;
+                for (const c of unfix) { S.delete(c); banned.add(c); }
+                anyProgress = true;
+              }
+              return anyProgress ? 'progress' : 'none';
+            };
+            let lastPlateauSig = '';
+            let fullIsolateDone = false;
+            for (let outer = 0; outer < 12; outer++) {
+              if (nowMs() > attemptDeadline - 100) break;
+              const bannedBefore = banned.size;
+              const baseBefore = base;
+              if (outer === 0 && (stage === 0 || freshRestart) && base < 10000000) isolate([...S]);
+              buildAndGrade(S);
+              if (solver.knownCount === area) {
+                if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
+                  solution = Int8Array.from(solver.grid);
+                  status = 'solved-conflict-repair';
+                  crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+                  return true;
+                }
+                break;
+              }
+              const res = runConfDfs(20000, attemptDeadline, 0);
+              if (process.env.NONO_DEBUG) console.error(`groupTest outer=${outer} grade=${base} S=${S.size} banned=${banned.size} core=${area - solver.knownCount} result=${res.result} nodes=${res.nodes} builds=${gradeBuilds} gradeMs=${gradeMs}`);
+              if (res.result === 'solved') {
+                status = 'solved-conflict-repair';
+                crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+                return true;
+              }
+              if (res.result === 'cap') {
+                const pr = runProbingDfs(6000, attemptDeadline);
+                if (pr.result === 'solved') {
+                  status = 'solved-conflict-repair';
+                  crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+                  return true;
+                }
+                break;
+              }
+              // Group-test the union of participants from every conflict in
+              // the unsat proof: collectively they implicate the remaining
+              // wrong cells even when single removals do not raise the grade.
+              const parts = (res.conflictCells ?? []).filter((c) => S.has(c));
+              if (process.env.NONO_DEBUG) console.error(`groupTest plateau parts=${parts.length} sig=${res.conflictSig}`);
+              if (!parts.length) break;
+              if (res.nodes >= 120) {
+                const mp = musPolish(res.nodes);
+                if (mp === 'solved') {
+                  status = 'solved-conflict-repair';
+                  crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+                  return true;
+                }
+                if (mp === 'progress') { base = buildAndGrade(S); continue; }
+              }
+              if (res.conflictSig !== lastPlateauSig) isolate(parts);
+              lastPlateauSig = res.conflictSig;
+              base = buildAndGrade(S);
+              if (banned.size === bannedBefore && base === baseBefore) {
+                // Swap-cluster scan: adjacent fixed pairs whose joint flip
+                // is line-consistent while each single flip contradicts.
+                // Wrong BP cells cluster as local swaps; flipping a true
+                // cluster makes the unsat proof harder or solves outright.
+                const lineValsOf = (line) => {
+                  const n = solver.lineLength(line);
+                  const vals = new Int8Array(n);
+                  for (let q = 0; q < n; q++) vals[q] = solver.grid[solver.cellIndex(line, q)];
+                  return vals;
+                };
+                const flipLineOk = (line, flips) => {
+                  const len = solver.lineLength(line);
+                  const vals = new Int8Array(len);
+                  for (let q = 0; q < len; q++) {
+                    const idx = solver.cellIndex(line, q);
+                    vals[q] = S.has(idx) ? valOf(idx) : 0;
+                  }
+                  for (const c of flips) {
+                    const inLine = line < h ? Math.floor(c / w) === line : (c % w) === line - h;
+                    if (!inLine) continue;
+                    const pos = line < h ? c % w : Math.floor(c / w);
+                    vals[pos] = -vals[pos];
+                  }
+                  return !analyzeLine(vals, solver.lineLength(line), line < h ? rowClues[line] : colClues[line - h]).contradiction;
+                };
+                const candidates = [];
+                for (const c of S) {
+                  if (decisions.has(c)) continue;
+                  const x = c % w, y = Math.floor(c / w);
+                  const nbrs = [];
+                  if (x + 1 < w) nbrs.push(c + 1);
+                  if (y + 1 < h) nbrs.push(c + w);
+                  if (x + 2 < w) nbrs.push(c + 2);
+                  if (y + 2 < h) nbrs.push(c + 2 * w);
+                  for (const n of nbrs) {
+                    if (!S.has(n) || decisions.has(n)) continue;
+                    const lines = [...new Set([y, h + x, Math.floor(n / w), h + (n % w)])];
+                    if (!lines.every((L) => flipLineOk(L, [c, n]))) continue;
+                    candidates.push([c, n]);
+                  }
+                }
+                // Local-propagation filter: flip the pair on a grid copy and
+                // propagate forced cells through affected lines only. True
+                // swap clusters stay consistent; innocent pairs contradict.
+                const localPropOk = (cells) => {
+                  // Test against S fixings only: the propagated grid's forced
+                  // cells were derived from the (possibly wrong) fixings and
+                  // would poison every true cluster flip.
+                  const g = new Int8Array(area);
+                  for (const i of S) g[i] = valOf(i);
+                  for (const c of cells) g[c] = -g[c];
+                  const inq = new Set();
+                  const queue = [];
+                  const push = (L, d) => { if (!inq.has(L)) { inq.add(L); queue.push([L, d]); } };
+                  for (const c of cells) { push(Math.floor(c / w), 0); push(h + (c % w), 0); }
+                  while (queue.length) {
+                    const [line, d] = queue.pop();
+                    inq.delete(line);
+                    const len = solver.lineLength(line);
+                    const vals = new Int8Array(len);
+                    for (let q = 0; q < len; q++) vals[q] = g[solver.cellIndex(line, q)];
+                    const res = analyzeLine(vals, len, line < h ? rowClues[line] : colClues[line - h]);
+                    if (res.contradiction) return false;
+                    for (const [pos, val] of res.forced) {
+                      const idx = solver.cellIndex(line, pos);
+                      if (g[idx] === 0) {
+                        g[idx] = val;
+                        if (d < 1) push(line < h ? h + pos : pos, d + 1);
+                      } else if (g[idx] !== val) return false;
+                    }
+                  }
+                  return true;
+                };
+                const filtered = candidates.filter((p) => localPropOk(p));
+                // Triples: candidate pairs sharing a cell, line-consistent as a
+                // triple. Bigger swap clusters (3 cells) fail every pair flip.
+                const pairAdj = new Map();
+                for (const [c, n] of candidates) {
+                  if (!pairAdj.has(c)) pairAdj.set(c, []);
+                  if (!pairAdj.has(n)) pairAdj.set(n, []);
+                  pairAdj.get(c).push(n);
+                  pairAdj.get(n).push(c);
+                }
+                const tripleSeen = new Set();
+                const triples = [];
+                for (const [c, n] of candidates) {
+                  for (const m of pairAdj.get(n) ?? []) {
+                    if (m === c || decisions.has(m)) continue;
+                    const trip = [c, n, m].sort((a, b) => a - b);
+                    const key = trip.join(',');
+                    if (tripleSeen.has(key)) continue;
+                    tripleSeen.add(key);
+                    const lines = [...new Set(trip.flatMap((i) => [Math.floor(i / w), h + (i % w)]))];
+                    if (lines.every((L) => flipLineOk(L, trip))) triples.push(trip);
+                  }
+                }
+                const filteredTriples = triples.filter((t) => localPropOk(t));
+                const units = [...filtered, ...filteredTriples];
+                units.sort((a, b) => a.reduce((s, i) => s + Math.abs(beliefsL[i]), 0) - b.reduce((s, i) => s + Math.abs(beliefsL[i]), 0));
+                if (process.env.NONO_DEBUG) console.error(`groupTest pairScan candidates=${candidates.length} filtered=${filtered.length} triples=${triples.length}/${filteredTriples.length}`);
+                let accepted = false;
+                let accepts = 0;
+                for (const unit of units.slice(0, 16)) {
+                  if (nowMs() > attemptDeadline - 100 || accepts >= 3) break;
+                  if (unit.some((i) => decisions.has(i))) continue;
+                  for (const i of unit) decisions.set(i, -bpSign(i));
+                  const g2 = buildAndGrade(S);
+                  if (g2 >= 10000000) {
+                    status = 'solved-conflict-repair';
+                    crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+                    return true;
+                  }
+                  const fr = runConfDfs(1200, attemptDeadline, 0);
+                  if (fr.result === 'solved') {
+                    status = 'solved-conflict-repair';
+                    crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+                    return true;
+                  }
+                  if (fr.nodes >= 1150 || g2 > base || fr.nodes > res.nodes * 1.5 + 15) {
+                    accepted = true;
+                    accepts++;
+                    base = g2;
+                    if (process.env.NONO_DEBUG) console.error(`groupTest pairFlip accept ${unit.join(',')} grade=${g2} nodes=${fr.nodes}`);
+                    continue;
+                  }
+                  for (const i of unit) decisions.delete(i);
+                }
+                base = buildAndGrade(S);
+                if (!accepted && base === baseBefore) {
+                  // Stall: one full-S isolate pass (catches wrong cells
+                  // outside the conflict participants) before giving up.
+                  if (!fullIsolateDone) {
+                    fullIsolateDone = true;
+                    const bb = banned.size;
+                    isolate([...S]);
+                    base = buildAndGrade(S);
+                    if (banned.size === bb && base === baseBefore) break;
+                  } else break;
+                }
+              }
+            }
+            crState = { banned: [...banned], decisions: [...decisions], suspect: [...(crState?.suspect ?? new Float64Array(area))], l2: l2Arr };
+            return false;
+          };
+
+          // --- Core DFS: fix BP-confident cells to their BP sign, then solve
+          // the residual unknown core with probing-enhanced DFS. A wrong
+          // fixing makes the core unsatisfiable, which is expensive to prove,
+          // so attempts use modest node caps across a threshold sweep.
+          const coreAttempt = (thr, cap, seedOff, fixMode, attemptDeadline, dfsCap = 0) => {
+            solver.undoTo(baseCheckpoint);
+            solver.propagate(allLines);
+            const order = [];
+            for (let i = 0; i < area; i++) {
+              if (solver.grid[i] !== 0) continue;
+              if (Math.abs(beliefsL[i]) < thr) continue;
+              if (fixMode === 'agree' && (bestComplete.grid01[i] === 1) !== (beliefsL[i] >= 0)) continue;
+              order.push(i);
+            }
+            order.sort((a, b) => Math.abs(beliefsL[b]) - Math.abs(beliefsL[a]));
+            // Fix cells in batches; on contradiction bisect the batch to
+            // isolate the offending cell(s), which stay unknown (suspect)
+            // instead of abandoning the whole threshold.
+            const fixBatch = (cells) => {
+              if (!cells.length) return;
+              const cp = solver.trailLength();
+              const q = new Set();
+              for (const i of cells) {
+                if (solver.grid[i] === 0) {
+                  solver.setCell(i, beliefsL[i] >= 0 ? 1 : -1);
+                  q.add(Math.floor(i / w));
+                  q.add(h + (i % w));
+                }
+              }
+              if (solver.propagate([...q])) return;
+              solver.undoTo(cp);
+              if (cells.length === 1) return;
+              const mid = cells.length >> 1;
+              fixBatch(cells.slice(0, mid));
+              fixBatch(cells.slice(mid));
+            };
+            for (let s = 0; s < order.length; s += 200) fixBatch(order.slice(s, s + 200));
+            if (solver.knownCount === area) {
+              if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
+                solution = Int8Array.from(solver.grid);
+                status = 'solved-core';
+                return 'solved';
+              }
+              return 'contra';
+            }
+            const probeRes = runProbingDfs(cap, attemptDeadline);
+            let ok = probeRes.result === 'solved';
+            let capHit = probeRes.result === 'cap';
+            if (process.env.NONO_DEBUG) console.error(`coreAttempt thr=${thr} mode=${fixMode} probe result=${probeRes.result} nodes=${probeRes.nodes} known=${solver.knownCount}`);
+            if (ok) return 'solved';
+            if (capHit && dfsCap > 0 && nowMs() < attemptDeadline - 100) {
+              // Second engine on the same fixed core: placement-branching DFS
+              // (much cheaper nodes than probing DFS).
+              solver.undoTo(baseCheckpoint);
+              solver.propagate(allLines);
+              for (let s = 0; s < order.length; s += 200) fixBatch(order.slice(s, s + 200));
+              {
+                const savedDeadline = dfsDeadline;
+                const savedBeliefs = beliefsL;
+                dfsDeadline = attemptDeadline;
+                refreshEnabled = false;
+                shavingEnabled = false;
+                solver.nodeCap = solver.nodes + dfsCap;
+                const dfsT0 = nowMs();
+                let threw = null;
+                try { ok = dfs(allLines); } catch (e) { threw = e; }
+                diag.dfsMs += nowMs() - dfsT0;
+                solver.nodeCap = Infinity;
+                refreshEnabled = true;
+                shavingEnabled = true;
+                beliefsL = savedBeliefs;
+                dfsDeadline = savedDeadline;
+                if (ok) { status = 'solved-core'; return 'solved'; }
+                if (threw && threw.code !== 'SLICE' && threw.code !== 'BUDGET' && threw.code !== 'TIMEOUT') throw threw;
+                capHit = true;
+              }
+            }
+            solver.undoTo(baseCheckpoint);
+            solver.propagate(allLines);
+            return capHit ? 'cap' : probeRes.nodes <= 2 ? 'unsat-fast' : 'unsat';
+          };
+
+          // --- Line repair: replace a violated line's cells with a sampled
+          // placement that most reduces perpendicular violations.
+          const lineRepairPass = (g01in, seedOff) => {
+            const g = Uint8Array.from(g01in);
+            const rng = mulberry32((seed ^ seedOff) >>> 0);
+            const buf3 = new Uint8Array(Math.max(w, h));
+            const rowViol = new Float64Array(h);
+            const colViol = new Float64Array(w);
+            const computeAll = () => {
+              let total = 0;
+              for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) buf3[x] = g[y * w + x];
+                rowViol[y] = lineViolationFast(buf3, w, rowClues[y]);
+                total += rowViol[y];
+              }
+              for (let x = 0; x < w; x++) {
+                for (let y = 0; y < h; y++) buf3[y] = g[y * w + x];
+                colViol[x] = lineViolationFast(buf3, h, colClues[x]);
+                total += colViol[x];
+              }
+              return total;
+            };
+            let total = computeAll();
+            const zeroVals = new Int8Array(Math.max(w, h));
+            for (let iter = 0; iter < 60 && total > 0; iter++) {
+              if (nowMs() > deadlineMs - 400) break;
+              let line = -1, lv = 0;
+              for (let y = 0; y < h; y++) if (rowViol[y] > lv) { lv = rowViol[y]; line = y; }
+              for (let x = 0; x < w; x++) if (colViol[x] > lv) { lv = colViol[x]; line = h + x; }
+              if (line < 0) break;
+              const n = line < h ? w : h;
+              const clue = line < h ? rowClues[line] : colClues[line - h];
+              const beliefsLine = new Float64Array(n);
+              for (let pos = 0; pos < n; pos++) {
+                const idx = line < h ? line * w + pos : pos * w + (line - h);
+                beliefsLine[pos] = beliefsL[idx] + (g[idx] ? 1.5 : -1.5);
+              }
+              const sampled = samplePlacements(zeroVals, n, clue, beliefsLine, rng, 48);
+              let bestP = null, bestDelta = 0;
+              const saved = new Uint8Array(n);
+              for (let pos = 0; pos < n; pos++) saved[pos] = g[line < h ? line * w + pos : pos * w + (line - h)];
+              for (const p of sampled) {
+                for (let pos = 0; pos < n; pos++) {
+                  const idx = line < h ? line * w + pos : pos * w + (line - h);
+                  g[idx] = p[pos] === 1 ? 1 : 0;
+                }
+                let delta = -lv;
+                if (line < h) {
+                  for (let x = 0; x < w; x++) {
+                    for (let y = 0; y < h; y++) buf3[y] = g[y * w + x];
+                    delta += lineViolationFast(buf3, h, colClues[x]) - colViol[x];
+                  }
+                } else {
+                  for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) buf3[x] = g[y * w + x];
+                    delta += lineViolationFast(buf3, w, rowClues[y]) - rowViol[y];
+                  }
+                }
+                if (delta < bestDelta) { bestDelta = delta; bestP = p; }
+              }
+              for (let pos = 0; pos < n; pos++) {
+                const idx = line < h ? line * w + pos : pos * w + (line - h);
+                g[idx] = bestP ? (bestP[pos] === 1 ? 1 : 0) : saved[pos];
+              }
+              if (!bestP) break;
+              total = computeAll();
+            }
+            return { grid01: g, violation: total };
+          };
+
+          // --- Region repair: contested cells (BP/MC disagreement, low
+          // belief, violated-line cells) dilated by a margin stay free;
+          // everything else is fixed to the BP sign and the region is
+          // exact-searched. Wrong BP clusters are local, so a modest margin
+          // captures them; widen the margin when the region proves unsat.
+          const regionRepair = (attemptDeadline) => {
+            const g01 = bestComplete.grid01;
+            const bufR = new Uint8Array(Math.max(w, h));
+            const vRows = new Uint8Array(h), vCols = new Uint8Array(w);
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) bufR[x] = g01[y * w + x];
+              if (lineViolationFast(bufR, w, rowClues[y]) > 0) vRows[y] = 1;
+            }
+            for (let x = 0; x < w; x++) {
+              for (let y = 0; y < h; y++) bufR[y] = g01[y * w + x];
+              if (lineViolationFast(bufR, h, colClues[x]) > 0) vCols[x] = 1;
+            }
+            const contested = new Uint8Array(area);
+            for (let i = 0; i < area; i++) {
+              const y = Math.floor(i / w), x = i % w;
+              if (Math.abs(beliefsL[i]) < 5) contested[i] = 1;
+              else if ((g01[i] === 1) !== (beliefsL[i] >= 0)) contested[i] = 1;
+              else if ((vRows[y] || vCols[x]) && Math.abs(beliefsL[i]) < 12) contested[i] = 1;
+            }
+            for (const margin of [1, 2, 3, 5, 8]) {
+             for (let iter = 0; iter < 12; iter++) {
+              if (nowMs() > attemptDeadline - 100) return false;
+              const region = new Uint8Array(area);
+              for (let i = 0; i < area; i++) {
+                if (!contested[i]) continue;
+                const y = Math.floor(i / w), x = i % w;
+                for (let dy = -margin; dy <= margin; dy++) {
+                  const yy = y + dy;
+                  if (yy < 0 || yy >= h) continue;
+                  for (let dx = -margin; dx <= margin; dx++) {
+                    const xx = x + dx;
+                    if (xx < 0 || xx >= w) continue;
+                    region[yy * w + xx] = 1;
+                  }
+                }
+              }
+              let regionSize = 0;
+              for (let i = 0; i < area; i++) regionSize += region[i];
+              if (process.env.NONO_DEBUG) console.error(`region margin=${margin} size=${regionSize}`);
+              if (regionSize > 2200) return false;
+              solver.undoTo(baseCheckpoint);
+              solver.propagate(allLines);
+              const cells = [];
+              for (let i = 0; i < area; i++) if (!region[i] && solver.grid[i] === 0) cells.push(i);
+              cells.sort((a, b) => Math.abs(beliefsL[b]) - Math.abs(beliefsL[a]));
+              const fixBatch = (cs) => {
+                if (!cs.length) return;
+                const cp = solver.trailLength();
+                const q = new Set();
+                for (const i of cs) {
+                  if (solver.grid[i] === 0) {
+                    solver.setCell(i, beliefsL[i] >= 0 ? 1 : -1);
+                    q.add(Math.floor(i / w));
+                    q.add(h + (i % w));
+                  }
+                }
+                if (solver.propagate([...q])) return;
+                solver.undoTo(cp);
+                if (cs.length === 1) return;
+                const mid = cs.length >> 1;
+                fixBatch(cs.slice(0, mid));
+                fixBatch(cs.slice(mid));
+              };
+              for (let s = 0; s < cells.length; s += 200) fixBatch(cells.slice(s, s + 200));
+              if (solver.knownCount === area) {
+                if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
+                  solution = Int8Array.from(solver.grid);
+                  status = 'solved-region';
+                  return true;
+                }
+                continue;
+              }
+              const res = runProbingDfs(6000, attemptDeadline);
+              if (process.env.NONO_DEBUG) console.error(`region margin=${margin} iter=${iter} size=${regionSize} core=${area - solver.knownCount} result=${res.result} nodes=${res.nodes} conflict=${res.conflictCells?.length ?? 0}`);
+              if (res.result === 'solved') { status = 'solved-region'; return true; }
+              if (res.result === 'cap') {
+                const pr = runPlacementDfs(30000, attemptDeadline);
+                if (process.env.NONO_DEBUG) console.error(`region margin=${margin} iter=${iter} placement=${pr}`);
+                if (pr === 'solved') { status = 'solved-region'; return true; }
+                if (pr === 'cap') return false;
+                break; // proven unsat: widen margin
+              }
+              // Unsat: pull the conflict culprits into the contested set and
+              // retry at the same margin; widen only when no culprits named.
+              let added = 0;
+              for (const c of res.conflictCells ?? []) {
+                if (!contested[c]) { contested[c] = 1; added++; }
+              }
+              if (!added) break;
+             }
+            }
+            return false;
+          };
+
+          // --- Exact repair around the best complete grid: fix cells where
+          // the MC grid and BP agree confidently outside violated lines, run
+          // probing DFS on the residual core; on a proven-unsat core, unfix
+          // the least-confident fixed cells in core lines and retry. This
+          // escapes confidently-wrong BP/MC clusters that poison fixed cores.
+          const repairAttempt = (attemptDeadline) => {
+            const g01 = bestComplete.grid01;
+            const bufR = new Uint8Array(Math.max(w, h));
+            const vRows = new Uint8Array(h), vCols = new Uint8Array(w);
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) bufR[x] = g01[y * w + x];
+              if (lineViolationFast(bufR, w, rowClues[y]) > 0) vRows[y] = 1;
+            }
+            for (let x = 0; x < w; x++) {
+              for (let y = 0; y < h; y++) bufR[y] = g01[y * w + x];
+              if (lineViolationFast(bufR, h, colClues[x]) > 0) vCols[x] = 1;
+            }
+            solver.undoTo(baseCheckpoint);
+            solver.propagate(allLines);
+            const fixedSet = new Set();
+            for (let i = 0; i < area; i++) {
+              if (solver.grid[i] !== 0) continue;
+              const y = Math.floor(i / w), x = i % w;
+              if (vRows[y] || vCols[x]) continue;
+              if ((g01[i] === 1) !== (beliefsL[i] >= 0)) continue;
+              if (Math.abs(beliefsL[i]) < 8) continue;
+              fixedSet.add(i);
+            }
+            const fixFromSet = () => {
+              const cells = [...fixedSet].sort((a, b) => Math.abs(beliefsL[b]) - Math.abs(beliefsL[a]));
+              const fixBatch = (cs) => {
+                if (!cs.length) return;
+                const cp = solver.trailLength();
+                const q = new Set();
+                for (const i of cs) {
+                  if (solver.grid[i] === 0) {
+                    solver.setCell(i, g01[i] ? 1 : -1);
+                    q.add(Math.floor(i / w));
+                    q.add(h + (i % w));
+                  }
+                }
+                if (solver.propagate([...q])) return;
+                solver.undoTo(cp);
+                if (cs.length === 1) { fixedSet.delete(cs[0]); return; }
+                const mid = cs.length >> 1;
+                fixBatch(cs.slice(0, mid));
+                fixBatch(cs.slice(mid));
+              };
+              for (let s = 0; s < cells.length; s += 200) fixBatch(cells.slice(s, s + 200));
+            };
+            for (let expand = 0; expand < 40; expand++) {
+              if (nowMs() > attemptDeadline - 100) break;
+              solver.undoTo(baseCheckpoint);
+              solver.propagate(allLines);
+              fixFromSet();
+              if (solver.knownCount === area) {
+                if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
+                  solution = Int8Array.from(solver.grid);
+                  status = 'solved-repair';
+                  return true;
+                }
+                break;
+              }
+              const res = runProbingDfs(3000, attemptDeadline);
+              if (process.env.NONO_DEBUG) console.error(`repair expand=${expand} fixed=${fixedSet.size} core=${area - solver.knownCount} result=${res.result} nodes=${res.nodes} conflict=${res.conflictCell}`);
+              if (res.result === 'solved') return true;
+              if (res.result === 'cap') {
+                // Core too hard for probing at this cap: try the cheaper
+                // placement DFS, then a bigger probing cap, before giving up.
+                const pr = runPlacementDfs(30000, attemptDeadline);
+                if (process.env.NONO_DEBUG) console.error(`repair expand=${expand} placement=${pr}`);
+                if (pr === 'solved') return true;
+                if (pr === 'cap') {
+                  const res2 = runProbingDfs(15000, attemptDeadline);
+                  if (res2.result === 'solved') return true;
+                  if (res2.result === 'cap') break;
+                  res.conflictCell = res2.conflictCell;
+                  res.conflictCells = res2.conflictCells;
+                }
+                // pr === 'unsat': fall through to conflict expansion using
+                // the probing conflict recorded before the cap.
+              }
+              if (res.conflictCell >= 0 && res.conflictCells?.length) {
+                // Conflict-directed expansion: unfix exactly the fixing cells
+                // that reason-walking identified as conflict participants.
+                let removed = 0;
+                for (const i of res.conflictCells) {
+                  if (fixedSet.delete(i)) removed++;
+                }
+                if (!removed) break;
+                continue;
+              }
+              const coreLines = new Set();
+              for (let i = 0; i < area; i++) {
+                if (solver.grid[i] === 0) { coreLines.add(Math.floor(i / w)); coreLines.add(h + (i % w)); }
+              }
+              const cand = [...fixedSet].filter((i) => coreLines.has(Math.floor(i / w)) || coreLines.has(h + (i % w)));
+              cand.sort((a, b) => Math.abs(beliefsL[a]) - Math.abs(beliefsL[b]));
+              if (!cand.length) break;
+              for (const i of cand.slice(0, 30)) fixedSet.delete(i);
+            }
+            solver.undoTo(baseCheckpoint);
+            solver.propagate(allLines);
+            return false;
+          };
+
+          const runMc = (steps, seedOff, mcDeadline) => {
+            const mcT0 = nowMs();
             const mc = minConflicts(
               bestComplete.grid01, w, h, rowClues, colClues, beliefsL,
-              (seed + round * 7919) >>> 0, dfsDeadline, stepsThisRound,
+              (seed + seedOff) >>> 0, mcDeadline, steps,
             );
-            diag.mcMs += Date.now() - mcT0;
+            diag.mcMs += nowMs() - mcT0;
             diag.mcSteps += mc.steps;
-            mcStepsUsed += mc.steps;
-            if (mc.violation < bestComplete.violation) {
-              bestComplete = { grid01: mc.grid01, violation: mc.violation };
-            }
-            mcBest = bestComplete;
-            if (bestComplete.violation === 0) {
-              const cand = new Int8Array(area);
-              for (let i = 0; i < area; i++) cand[i] = bestComplete.grid01[i] ? 1 : -1;
-              if (verifyGrid(cand, w, h, rowClues, colClues)) {
-                solution = cand;
-                status = 'solved-mc';
+            acceptComplete(mc.grid01, mc.violation);
+            return mc;
+          };
+
+          // Phases are step/node-budgeted (deterministic); wall time is only
+          // an emergency stop near the slice deadline.
+          const coreDeadline = deadlineMs - 400;
+
+          // Phase core sweep 1 (BP fixing only; needs no MC grid, and often
+          // solves glassy instances in a handful of nodes).
+          if (!solution && nowMs() < coreDeadline - 200) {
+            const cap1 = stage === 0 ? 900 : 2500;
+            const dfsCap1 = stage === 0 ? 2500 : 12000;
+            const thrs1 = [5, 4, 6, 3, 8, 12, 2];
+            let triedHigh = false;
+            for (let ti = 0; ti < thrs1.length; ti++) {
+              if (nowMs() > coreDeadline - 150) break;
+              if (thrs1[ti] >= 12) triedHigh = true;
+              const attDl = Math.min(coreDeadline, nowMs() + Math.max(2500, ((coreDeadline - nowMs()) / (thrs1.length - ti)) * 2.2));
+              const r = coreAttempt(thrs1[ti], cap1, 101 + thrs1[ti] * 17 + stage * 1009, 'bp', attDl, dfsCap1);
+              if (r === 'solved') break;
+              if (r === 'unsat-fast') {
+                // BP fixing is poisoned: lower thresholds fix supersets and
+                // will fail the same way. Give the highest threshold one
+                // chance (wrong cells may sit below it), then stop.
+                if (triedHigh) break;
+                const r2 = coreAttempt(12, cap1, 101 + 12 * 17 + stage * 1009, 'bp', attDl, dfsCap1);
+                if (r2 === 'solved') break;
+                break;
               }
-              break;
             }
-            if (bestComplete.violation <= 60 && Date.now() < deadlineMs - 1500) {
-              if (runLNS(bestComplete.grid01)) break;
-              if (solver.bestGrid) {
-                const cand01 = new Uint8Array(area);
-                for (let i = 0; i < area; i++) {
-                  cand01[i] = solver.bestGrid[i] === 1 ? 1 : solver.bestGrid[i] === -1 ? 0 : beliefsL[i] >= 0 ? 1 : 0;
-                }
-                const v = gridViolation(cand01, w, h, rowClues, colClues);
-                if (v < bestComplete.violation) {
-                  bestComplete = { grid01: cand01, violation: v };
-                  mcBest = bestComplete;
-                }
+          }
+          // Phase core conflict repair (MUS-minimized unfixing on cheap
+          // unsat proofs).
+          if (!solution && nowMs() < coreDeadline - 200) {
+            const crDeadline = Math.min(coreDeadline, nowMs() + (coreDeadline - nowMs()) * 0.75);
+            coreConflictRepair(crDeadline);
+          }
+          // Phase MC-A: strong local search from the BP fill (skipped on warm
+          // retries, which already carry a good complete grid).
+          if (!solution && stage === 0 && nowMs() < coreDeadline - 200) {
+            runMc(clamp(Math.round(area * 2.2), 5000, 12000), 0, coreDeadline);
+          }
+          // Phase MC-B + line repair.
+          if (!solution && nowMs() < coreDeadline - 200) {
+            runMc(clamp(Math.round(area * 2), 4000, 10000), 7919 + stage * 104729, coreDeadline);
+            if (!solution && bestComplete.violation <= 40) {
+              const rep = lineRepairPass(bestComplete.grid01, 555 + stage * 31);
+              acceptComplete(rep.grid01, rep.violation);
+            }
+          }
+          // Phase exact repair (conflict-driven core expansion).
+          if (!solution && bestComplete.violation <= 80 && nowMs() < coreDeadline - 200) {
+            repairAttempt(coreDeadline);
+          }
+          // Phase region repair (contested-cluster exact search).
+          if (!solution && bestComplete.violation <= 80 && nowMs() < coreDeadline - 200) {
+            regionRepair(coreDeadline);
+          }
+          // Phase LNS exact repair around the best complete grid.
+          if (!solution && bestComplete.violation <= 80 && nowMs() < deadlineMs - 1500) {
+            runLNS(bestComplete.grid01);
+            if (!solution && solver.bestGrid) {
+              const cand01 = new Uint8Array(area);
+              for (let i = 0; i < area; i++) {
+                cand01[i] = solver.bestGrid[i] === 1 ? 1 : solver.bestGrid[i] === -1 ? 0 : beliefsL[i] >= 0 ? 1 : 0;
+              }
+              acceptComplete(cand01, gridViolation(cand01, w, h, rowClues, colClues));
+            }
+          }
+          // Phase core sweep 2: bigger caps + BP∩MC agreement fixing.
+          if (!solution && nowMs() < coreDeadline - 200) {
+            const cap2 = stage === 0 ? 2500 : 6000;
+            const dfsCap2 = stage === 0 ? 15000 : 50000;
+            const thrs2 = [5, 4, 3, 6, 2, 8, 12];
+            let triedHigh2 = false;
+            for (let ti = 0; ti < thrs2.length; ti++) {
+              if (nowMs() > coreDeadline - 150) break;
+              if (thrs2[ti] >= 12) triedHigh2 = true;
+              const attDl = Math.min(coreDeadline, nowMs() + Math.max(2500, ((coreDeadline - nowMs()) / (thrs2.length - ti)) * 2.2));
+              const r = coreAttempt(thrs2[ti], cap2, 7331 + thrs2[ti] * 29 + stage * 7919, 'agree', attDl, dfsCap2);
+              if (r === 'solved') break;
+              if (r === 'unsat-fast') {
+                if (triedHigh2) break;
+                const r2 = coreAttempt(12, cap2, 7331 + 12 * 29 + stage * 7919, 'agree', attDl, dfsCap2);
+                if (r2 === 'solved') break;
+                break;
               }
             }
-            if (bestComplete.violation > 90 && round >= 2) break;
           }
         }
         if (!solution) {
-          if (Date.now() > dfsDeadline) {
+          if (nowMs() > dfsDeadline) {
             status = 'timeout';
           } else {
-            plainDfsT0 = Date.now();
-            solver.nodeCap = solver.nodes + (area >= 3600 ? 70000 : 50000);
+            plainDfsT0 = nowMs();
+            solver.nodeCap = solver.nodes + (area >= 3600 ? 45000 : 40000);
             let okDfs = false;
             try { okDfs = dfs(allLines); } catch (e) {
               if (e.code !== 'SLICE') throw e;
               status = 'timeout';
             }
             solver.nodeCap = Infinity;
-            diag.dfsMs += Date.now() - plainDfsT0;
+            diag.dfsMs += nowMs() - plainDfsT0;
             plainDfsT0 = 0;
             if (okDfs) status = 'solved';
           }
@@ -1455,7 +2621,7 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
       }
     }
   } catch (e) {
-    if (plainDfsT0) { diag.dfsMs += Date.now() - plainDfsT0; plainDfsT0 = 0; }
+    if (plainDfsT0) { diag.dfsMs += nowMs() - plainDfsT0; plainDfsT0 = 0; }
     if (e.code === 'BUDGET') status = 'budget';
     else if (e.code === 'TIMEOUT') status = 'timeout';
     else throw e;
@@ -1471,8 +2637,11 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
     // Best-effort: probability fill from the deepest partial grid, then hill-climb.
     const base = solver.bestGrid ?? new Int8Array(area);
     const g01 = new Uint8Array(area);
-    const bpBest = computeBeliefs(w, h, rowClues, colClues, base, 60, 0.7, deadlineMs - 800);
-    const fillBeliefs = bpBest && bpBest.roundsUsed > 0 ? bpBest.L : beliefsL;
+    let fillBeliefs = beliefsL;
+    if (!fillBeliefs && nowMs() < deadlineMs - 500) {
+      const bpBest = computeBeliefs(w, h, rowClues, colClues, base, 60, 0.7, deadlineMs - 300);
+      if (bpBest && bpBest.roundsUsed > 0) fillBeliefs = bpBest.L;
+    }
     if (fillBeliefs) {
       for (let i = 0; i < area; i++) {
         g01[i] = base[i] === 1 ? 1 : base[i] === -1 ? 0 : fillBeliefs[i] >= 0 ? 1 : 0;
@@ -1508,9 +2677,9 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
     if (mcBest && mcBest.violation < gridViolation(g01, w, h, rowClues, colClues)) {
       g01.set(mcBest.grid01);
     }
-    const mc2T0 = Date.now();
-    const climbed = minConflicts(g01, w, h, rowClues, colClues, fillBeliefs, seed ^ 0x77, deadlineMs, clamp(Math.round(area * 4), 4000, 20000));
-    diag.mc2Ms = Date.now() - mc2T0;
+    const mc2T0 = nowMs();
+    const climbed = minConflicts(g01, w, h, rowClues, colClues, fillBeliefs, seed ^ 0x77, deadlineMs, clamp(Math.round(area * 2.5), 3000, 12000));
+    diag.mc2Ms = nowMs() - mc2T0;
     diag.mcSteps += climbed.steps;
     if (mcBest && mcBest.violation < climbed.violation) {
       climbed.grid01 = mcBest.grid01;
@@ -1525,16 +2694,27 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
     }
   }
   const verified = solved && verifyGrid(outGrid, w, h, rowClues, colClues);
+  if (!verified && mcBest && mcBest.violation < violation) {
+    violation = mcBest.violation;
+  }
   return {
     grid: outGrid,
     solved: verified,
     status,
     nodes: solver.nodes,
-    ms: Date.now() - t0,
+    ms: nowMs() - t0,
     bestKnown: solver.bestKnown,
     violation,
     area,
     diag,
+    warm: {
+      beliefsL,
+      bpRoundsUsed,
+      bestGrid01: mcBest?.grid01 ?? null,
+      bestViolation: mcBest?.violation ?? violation,
+      stage: stage + 1,
+      crState,
+    },
   };
 }
 
@@ -1687,53 +2867,66 @@ function discoverFromDir(dir, out) {
 
 function discoverInstances(argvPaths) {
   const out = [];
+  const fromDir = (dir) => {
+    const before = out.length;
+    discoverFromDir(dir, out);
+    if (out.length === before && fs.existsSync(dir)) {
+      // Loose puzzle files directly in the input directory (e.g. p1.txt).
+      for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.txt')).sort()) {
+        out.push({ id: instanceIdFor(path.join(dir, f)), file: path.join(dir, f) });
+      }
+    }
+  };
   if (argvPaths.length) {
     for (const p of argvPaths) {
       const abs = path.resolve(p);
       if (!fs.existsSync(abs)) { console.error('skip missing path:', p); continue; }
-      if (fs.statSync(abs).isDirectory()) {
-        const before = out.length;
-        discoverFromDir(abs, out);
-        if (out.length === before) {
-          for (const f of fs.readdirSync(abs).filter((f) => f.endsWith('.txt')).sort()) {
-            out.push({ id: instanceIdFor(path.join(abs, f)), file: path.join(abs, f) });
-          }
-        }
-      } else {
-        out.push({ id: instanceIdFor(abs), file: abs });
-      }
+      if (fs.statSync(abs).isDirectory()) fromDir(abs);
+      else out.push({ id: instanceIdFor(abs), file: abs });
     }
     return out;
   }
-  if (process.env.INPUT_DIR) { discoverFromDir(path.resolve(process.env.INPUT_DIR), out); return out; }
-  discoverFromDir('/input', out);
-  if (out.length) return out;
-  discoverFromDir(path.resolve('./input'), out);
-  if (out.length) return out;
+  if (process.env.INPUT_DIR) { fromDir(path.resolve(process.env.INPUT_DIR)); return out; }
+  // Grader layout first (/bot/in with p1..p10 dirs), then common fallbacks.
+  for (const dir of ['/bot/in', '/input', path.resolve('./in'), path.resolve('./input')]) {
+    fromDir(dir);
+    if (out.length) return out;
+  }
   const single = path.resolve('./puzzle.txt');
   if (fs.existsSync(single)) out.push({ id: 'puzzle', file: single });
   return out;
 }
 
-function writeOutputs(id, text, alsoRoot = false) {
+function outputBases() {
+  if (process.env.OUTPUT_DIR) return [path.resolve(process.env.OUTPUT_DIR)];
   const bases = [];
-  if (process.env.OUTPUT_DIR) bases.push(path.resolve(process.env.OUTPUT_DIR));
-  else bases.push('/output', path.resolve('./output'));
+  if (fs.existsSync('/bot')) bases.push('/bot/out');
+  bases.push('/output', path.resolve('./output'));
+  return bases;
+}
+
+function writeOutputs(id, text, alsoRoot = false) {
   let lastErr = null;
-  for (const base of bases) {
+  let written = null;
+  for (const base of outputBases()) {
     try {
+      fs.mkdirSync(base, { recursive: true });
+      // Flat grader layout: <out>/<id>.txt (e.g. /bot/out/p1.txt).
+      fs.writeFileSync(path.join(base, id + '.txt'), text);
       const dir = path.join(base, id);
       fs.mkdirSync(dir, { recursive: true });
       for (const name of CONFIG.OUTPUT_FILES) fs.writeFileSync(path.join(dir, name), text);
       if (alsoRoot) {
         for (const name of CONFIG.OUTPUT_FILES) fs.writeFileSync(path.join(base, name), text);
       }
-      return dir;
+      written = dir;
+      if (process.env.OUTPUT_DIR) break;
     } catch (e) {
       lastErr = e;
     }
   }
-  throw lastErr;
+  if (!written) throw lastErr;
+  return written;
 }
 
 function main() {
@@ -1756,20 +2949,22 @@ function main() {
   }
   parsed.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
   const totalBudget = Number(process.env.TIME_BUDGET_MS || CONFIG.TOTAL_BUDGET_MS);
-  const start = Date.now();
-  // Hard global cap: solving must end by solveGlobalDeadline; the last 250 ms
-  // of the budget are reserved for writing outputs.
+  const start = nowMs();
+  // Hard global cap: solving must end by solveGlobalDeadline; the last 1.2 s
+  // of the budget are reserved for writing outputs. The first pass is capped
+  // at ~66% of the budget so hard puzzles keep a large retry reserve;
+  // retries warm-start from beliefs/best grid and escalate search caps.
   const solveGlobalDeadline = start + totalBudget - 1200;
-  const firstPassDeadline = start + Math.round(totalBudget * 0.85) - 1200;
-  const minSlice = (area) => clamp(Math.round(area * 0.9), 600, 6000);
+  const firstPassDeadline = start + Math.round(totalBudget * 0.66) - 1200;
+  const minSlice = (area) => clamp(Math.round(area * 0.55), 500, 3500);
   const weight = (area) => Math.pow(area, 0.7);
   const entries = [];
   parsed.forEach((inst, i) => {
-    const now = Date.now();
+    const now = nowMs();
     const remaining = Math.max(0, firstPassDeadline - now);
     const laterReserve = parsed.slice(i + 1).reduce((sum, q) => sum + minSlice(q.area), 0);
     const sumW = parsed.slice(i).reduce((sum, q) => sum + weight(q.area), 0);
-    const softCap = clamp(inst.area * 9, 2000, 30000);
+    const softCap = clamp(Math.round(inst.area * 3.4), 1800, 16000);
     let slice = sumW > 0 ? (remaining * weight(inst.area)) / sumW : remaining;
     slice = clamp(slice, Math.min(minSlice(inst.area), remaining), softCap);
     slice = Math.min(slice, Math.max(0, remaining - laterReserve));
@@ -1781,7 +2976,7 @@ function main() {
     } catch (e) {
       console.error(`[${inst.id}] solver error: ${e.message}; writing line-solve fallback`);
       const line = lineSolveOnly(inst.w, inst.h, inst.rowClues, inst.colClues);
-      result = { grid: line.grid, solved: false, status: 'fallback', nodes: 0, ms: Date.now() - now, violation: -1, diag: {} };
+      result = { grid: line.grid, solved: false, status: 'fallback', nodes: 0, ms: nowMs() - now, violation: -1, diag: {} };
     }
     entries.push({ inst, result });
     const text = gridToText(result.grid, inst.w, inst.h);
@@ -1790,23 +2985,35 @@ function main() {
     console.error(
       `[${inst.id}] ${inst.w}x${inst.h} status=${result.status} solved=${result.solved} ` +
       `nodes=${result.nodes} ms=${result.ms} violation=${result.violation} ` +
-      `bp=${d.bpMs ?? 0} mc=${d.mcMs ?? 0} dfs=${d.dfsMs ?? 0} mc2=${d.mc2Ms ?? 0} -> ${dir}`,
+      `bp=${d.bpMs ?? 0} mc=${d.mcMs ?? 0} dfs=${d.dfsMs ?? 0} core=${d.coreNodes ?? 0} mc2=${d.mc2Ms ?? 0} -> ${dir}`,
     );
   });
-  // Retry pass: spend leftover budget on unsolved puzzles with fresh seeds.
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const unsolved = entries.filter((e) => !e.result.solved).sort((a, b) => a.result.violation - b.result.violation);
+  // Retry rounds: concentrate leftover budget on unsolved puzzles, weighted
+  // by size and closeness (low violation = closer to solved). Warm state
+  // (beliefs + best grid) carries over so retries escalate instead of redo.
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    const unsolved = entries
+      .filter((e) => !e.result.solved)
+      .sort((a, b) => (a.result.violation - b.result.violation) || (b.inst.area - a.inst.area));
     if (!unsolved.length) break;
-    for (const entry of unsolved) {
-      const remaining = solveGlobalDeadline - Date.now();
-      if (remaining < 800) break;
-      const slice = Math.min(remaining, Math.max(6000, remaining / unsolved.length));
+    const remaining0 = solveGlobalDeadline - nowMs();
+    if (remaining0 < 1000) break;
+    const weights = unsolved.map((e) =>
+      weight(e.inst.area) * clamp(24 / ((e.result.violation >= 0 ? e.result.violation : 60) + 6), 0.35, 2.5));
+    const sumW = weights.reduce((s, x) => s + x, 0);
+    let progressed = false;
+    for (let k = 0; k < unsolved.length; k++) {
+      const entry = unsolved[k];
+      const remaining = solveGlobalDeadline - nowMs();
+      if (remaining < 900) break;
+      const slice = clamp(Math.round((remaining0 * weights[k]) / sumW), 1200, remaining);
       const seed = (hashSeed(entry.inst.id) + attempt * 100003) >>> 0;
       let result2;
       try {
         result2 = solvePuzzle(entry.inst.w, entry.inst.h, entry.inst.rowClues, entry.inst.colClues, {
-          deadlineMs: Date.now() + slice,
+          deadlineMs: nowMs() + slice,
           seed,
+          warm: entry.result.warm ?? null,
         });
       } catch (e) {
         console.error(`[${entry.inst.id}] retry error: ${e.message}`);
@@ -1819,11 +3026,16 @@ function main() {
       );
       if (improved) {
         entry.result = result2;
+        progressed = true;
         writeOutputs(entry.inst.id, gridToText(result2.grid, entry.inst.w, entry.inst.h), parsed.length === 1);
+      } else if (result2.warm) {
+        // Keep the escalated warm state even when the grid did not improve.
+        entry.result.warm = result2.warm;
       }
     }
+    if (!progressed && attempt >= 3) break;
   }
-  console.error(`total ms=${Date.now() - start} puzzles=${parsed.length} budgetMs=${totalBudget}`);
+  console.error(`total ms=${nowMs() - start} puzzles=${parsed.length} budgetMs=${totalBudget}`);
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
