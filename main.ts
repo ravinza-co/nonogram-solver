@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 export const CONFIG = {
   FILLED: '#',
   EMPTY: '.',
-  TOTAL_WORK: 32000,
+  TOTAL_WORK: 38000,
   OUTPUT_FILES: ['solution.txt', 'grid.txt', 'answer.txt'],
   PLACEMENT_BRANCH_MAX: 48,
   PLACEMENT_ENUM_CAP: 4096,
@@ -2977,7 +2977,7 @@ function main() {
   // retries warm-start from beliefs/best grid and escalate search caps.
   const solveGlobalDeadlineW = start + totalBudget - 1200;
   const firstPassDeadlineW = start + Math.round(totalBudget * 0.75) - 1200;
-  const minSlice = (area) => clamp(Math.round(area * 0.55), 500, 3500);
+  const minSlice = (area) => clamp(Math.round(area * 0.55), 900, 3500);
   const weight = (area) => area;
   const entries = [];
   // Kill-safety: write a valid fallback grid for every puzzle before any
@@ -2993,7 +2993,7 @@ function main() {
     const remaining = Math.max(0, firstPassDeadlineW - now);
     const laterReserve = parsed.slice(i + 1).reduce((sum, q) => sum + minSlice(q.area), 0);
     const sumW = parsed.slice(i).reduce((sum, q) => sum + weight(q.area), 0);
-    const softCap = clamp(Math.round(inst.area * 4.5), 1800, 22000);
+    const softCap = clamp(Math.round(inst.area * 4.5), 2600, 22000);
     let slice = sumW > 0 ? (remaining * weight(inst.area)) / sumW : remaining;
     slice = clamp(slice, Math.min(minSlice(inst.area), remaining), softCap);
     slice = Math.min(slice, Math.max(0, remaining - laterReserve));
