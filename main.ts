@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 export const CONFIG = {
   FILLED: '#',
   EMPTY: '.',
-  TOTAL_WORK: 30000,
+  TOTAL_WORK: 45000,
   OUTPUT_FILES: ['solution.txt', 'grid.txt', 'answer.txt'],
   PLACEMENT_BRANCH_MAX: 48,
   PLACEMENT_ENUM_CAP: 4096,
