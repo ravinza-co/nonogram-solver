@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 export const CONFIG = {
   FILLED: '#',
   EMPTY: '.',
-  TOTAL_WORK: 38000,
+  TOTAL_WORK: 30000,
   OUTPUT_FILES: ['solution.txt', 'grid.txt', 'answer.txt'],
   PLACEMENT_BRANCH_MAX: 48,
   PLACEMENT_ENUM_CAP: 4096,
@@ -1125,9 +1125,10 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
   let status = 'exhausted';
   const climbReserve = clamp(Math.round(area * 1.2), 700, 5000);
   let dfsDeadlineW = deadlineW - climbReserve;
-  // BP may use at most ~45% of the slice; the rest is reserved for the
-  // exact core search and repair, which BP alone cannot replace.
-  const bpDeadlineW = t0 + Math.round((deadlineW - t0) * 0.45);
+  // BP cap: 45% of slice, 58% for large puzzles — glassy instances need
+  // full BP convergence or the core search explodes. BP self-terminates
+  // on convergence, so the higher cap only binds when it is needed.
+  const bpDeadlineW = t0 + Math.round((deadlineW - t0) * (area >= 2500 ? 0.55 : 0.45));
   const warm = opts.warm ?? null;
   const stage = warm?.stage ?? 0;
   let beliefsL = warm?.beliefsL ?? null;
@@ -1366,11 +1367,34 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
         status = 'solved';
       } else {
         const bpRoundsTarget = area >= 2500 ? 170 : area >= 900 ? 120 : 90;
-        if (area >= 400 && (!beliefsL || bpRoundsUsed < bpRoundsTarget) && workNow() < bpDeadlineW) {
+        if (area >= 400 && stage === 0 && workNow() < bpDeadlineW) {
           const bpW0 = workNow();
           const bp = computeBeliefs(w, h, rowClues, colClues, solver.grid, bpRoundsTarget, 0.7, bpDeadlineW);
           diag.bpWork = workNow() - bpW0;
           if (bp) { beliefsL = bp.L; bpRoundsUsed = bp.roundsUsed; lastBeliefKnown = solver.knownCount; }
+        } else if (area >= 900 && stage >= 1 && beliefsL && deadlineW - t0 >= 4000 && workNow() < bpDeadlineW) {
+          // Warm retry diversification: fresh alternate BP (damping 0.5,
+          // per-stage seeded init) merged into the carried beliefs with a
+          // veto rule — cells the alternate run strongly contradicts are
+          // shrunk so threshold fixing skips them; strong agreements get
+          // a small boost. Fixing sets change per retry instead of
+          // repeating the failed warm path.
+          const bpW0 = workNow();
+          const bp2 = computeBeliefs(w, h, rowClues, colClues, solver.grid, bpRoundsTarget, 0.5, bpDeadlineW,
+            { initSeed: (seed + stage * 2654435761) >>> 0, initAmp: 0.9 });
+          if (bp2) {
+            const out = new Float64Array(area);
+            for (let i = 0; i < area; i++) {
+              if (solver.grid[i] !== 0) { out[i] = beliefsL[i]; continue; }
+              const a = beliefsL[i], b = bp2.L[i];
+              if ((a >= 0) !== (b >= 0) && Math.abs(b) > 4) out[i] = a * 0.25;
+              else if ((a >= 0) === (b >= 0) && Math.abs(b) > 6) out[i] = clamp(a * 1.15, -30, 30);
+              else out[i] = a;
+            }
+            beliefsL = out;
+            lastBeliefKnown = solver.knownCount;
+          }
+          diag.bpWork = workNow() - bpW0;
         } else if (beliefsL) {
           lastBeliefKnown = solver.knownCount;
         }
@@ -1578,7 +1602,7 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
               solver.nodes++;
               addWork(10 + (area >> 6));
               if (coreNodes > cap) { capHit = true; return false; }
-              if ((coreNodes & 255) === 0 && workNow() > attemptDeadlineW) { capHit = true; return false; }
+              if ((coreNodes & 15) === 0 && workNow() > attemptDeadlineW) { capHit = true; return false; }
               if (solver.knownCount === area) {
                 if (verifyGrid(solver.grid, w, h, rowClues, colClues)) {
                   solution = Int8Array.from(solver.grid);
@@ -1595,8 +1619,10 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
               const probeSet = unknowns.slice(0, depth < 2 ? 48 : 16);
               let bestIdx = -1, bestGain = -1;
               const forcedNow = [];
+              let probeCount = 0;
               for (const idx of probeSet) {
                 if (solver.grid[idx] !== 0) continue;
+                if ((++probeCount & 7) === 0 && workNow() > attemptDeadlineW) { capHit = true; return false; }
                 const res = probeCell(idx);
                 if (!res[1].ok && !res[-1].ok) {
                   const cs = new Set();
@@ -2541,14 +2567,14 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
           // Phase core sweep 1 (BP fixing only; needs no MC grid, and often
           // solves glassy instances in a handful of nodes).
           if (!solution && workNow() < coreDeadlineW - 200) {
-            const cap1 = stage === 0 ? 900 : 2500;
-            const dfsCap1 = stage === 0 ? 2500 : 12000;
+            const cap1 = stage === 0 ? 1400 : 2500;
+            const dfsCap1 = stage === 0 ? 4500 : 12000;
             const thrs1 = [5, 4, 6, 3, 8, 12, 2];
             let triedHigh = false;
             for (let ti = 0; ti < thrs1.length; ti++) {
               if (workNow() > coreDeadlineW - 150) break;
               if (thrs1[ti] >= 12) triedHigh = true;
-              const attDl = Math.min(coreDeadlineW, workNow() + Math.max(2500, ((coreDeadlineW - workNow()) / (thrs1.length - ti)) * 2.2));
+              const attDl = Math.min(coreDeadlineW, workNow() + Math.max(2500, ((coreDeadlineW - workNow()) / (thrs1.length - ti)) * 2.6));
               const r = coreAttempt(thrs1[ti], cap1, 101 + thrs1[ti] * 17 + stage * 1009, 'bp', attDl, dfsCap1);
               if (r === 'solved') break;
               if (r === 'unsat-fast') {
@@ -2581,6 +2607,37 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
               acceptComplete(rep.grid01, rep.violation);
             }
           }
+          // Phase MC-C (retries only): perturbed restarts. Flip low-margin
+          // cells in violated lines of the best grid, then short MC runs
+          // from the perturbed basin instead of re-walking the same one.
+          if (!solution && stage >= 1 && bestComplete.violation > 20 && workNow() < coreDeadlineW - 200) {
+            const rngP = mulberry32((seed ^ 0x51f15e) >>> 0);
+            const buf3 = new Uint8Array(Math.max(w, h));
+            for (let r = 0; r < 2 && !solution && workNow() < coreDeadlineW - 200; r++) {
+              const g = Uint8Array.from(bestComplete.grid01);
+              const vR = new Uint8Array(h), vC = new Uint8Array(w);
+              for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) buf3[x] = g[y * w + x];
+                if (lineViolationFast(buf3, w, rowClues[y]) > 0) vR[y] = 1;
+              }
+              for (let x = 0; x < w; x++) {
+                for (let y = 0; y < h; y++) buf3[y] = g[y * w + x];
+                if (lineViolationFast(buf3, h, colClues[x]) > 0) vC[x] = 1;
+              }
+              for (let i = 0; i < area; i++) {
+                if (solver.grid[i] !== 0) continue;
+                const x = i % w, y = Math.floor(i / w);
+                if ((vR[y] || vC[x]) && Math.abs(beliefsL[i]) < 3 && rngP() < 0.5) g[i] ^= 1;
+              }
+              const mcW0 = workNow();
+              const mc = minConflicts(g, w, h, rowClues, colClues, beliefsL,
+                (seed + 31337 * (r + 1) + stage * 7919) >>> 0, coreDeadlineW,
+                clamp(Math.round(area * 1.2), 3000, 8000));
+              diag.mcWork += workNow() - mcW0;
+              diag.mcSteps += mc.steps;
+              acceptComplete(mc.grid01, mc.violation);
+            }
+          }
           // Phase exact repair (conflict-driven core expansion).
           if (!solution && bestComplete.violation <= 80 && workNow() < coreDeadlineW - 200) {
             repairAttempt(coreDeadlineW);
@@ -2609,7 +2666,7 @@ export function solvePuzzle(w, h, rowClues, colClues, opts = {}) {
             for (let ti = 0; ti < thrs2.length; ti++) {
               if (workNow() > coreDeadlineW - 150) break;
               if (thrs2[ti] >= 12) triedHigh2 = true;
-              const attDl = Math.min(coreDeadlineW, workNow() + Math.max(2500, ((coreDeadlineW - workNow()) / (thrs2.length - ti)) * 2.2));
+              const attDl = Math.min(coreDeadlineW, workNow() + Math.max(2500, ((coreDeadlineW - workNow()) / (thrs2.length - ti)) * 2.6));
               const r = coreAttempt(thrs2[ti], cap2, 7331 + thrs2[ti] * 29 + stage * 7919, 'agree', attDl, dfsCap2);
               if (r === 'solved') break;
               if (r === 'unsat-fast') {
@@ -2976,7 +3033,7 @@ function main() {
   // at ~66% of the budget so hard puzzles keep a large retry reserve;
   // retries warm-start from beliefs/best grid and escalate search caps.
   const solveGlobalDeadlineW = start + totalBudget - 1200;
-  const firstPassDeadlineW = start + Math.round(totalBudget * 0.75) - 1200;
+  const firstPassDeadlineW = start + Math.round(totalBudget * 0.88) - 1200;
   const minSlice = (area) => clamp(Math.round(area * 0.55), 900, 3500);
   const weight = (area) => area;
   const entries = [];
@@ -3035,7 +3092,9 @@ function main() {
       const entry = unsolved[k];
       const remaining = solveGlobalDeadlineW - workNow();
       if (remaining < 900) break;
-      const slice = clamp(Math.round((remaining0 * weights[k]) / sumW), 1200, remaining);
+      let slice = clamp(Math.round((remaining0 * weights[k]) / sumW), 1800, remaining);
+      // Near-misses (violation <= 20) get a guaranteed exact-repair slice.
+      if (entry.result.violation >= 0 && entry.result.violation <= 20) slice = Math.max(slice, Math.min(2600, remaining));
       const seed = (hashSeed(entry.inst.id) + attempt * 100003) >>> 0;
       let result2;
       try {
